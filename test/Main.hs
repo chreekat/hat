@@ -29,6 +29,7 @@ import Hat.Rex.ControlSpec qualified
 import Hat.Rex.DataSpec qualified
 import Hat.Rex.LayoutSpec qualified
 import Hat.Rex.LogSpec qualified
+import Hat.ScopeSpec qualified
 import Hat.Rex.AttachSpec qualified
 import Hat.Rex.ReplaySpec qualified
 import Hat.Rex.ScenarioSpec qualified
@@ -213,6 +214,7 @@ main = withWatchdog 90 $ hspec $ labelItems $ parallel $ do
     describe "Hat.Rex.Data" Hat.Rex.DataSpec.spec
     describe "Hat.Rex.Layout" Hat.Rex.LayoutSpec.spec
     describe "Hat.Rex.Log" Hat.Rex.LogSpec.spec
+    describe "Hat.Scope" Hat.ScopeSpec.spec
     describe "Hat.Rex.Attach" Hat.Rex.AttachSpec.spec
     describe "Hat.Rex.Replay" Hat.Rex.ReplaySpec.spec
     describe "Hat.Rex.Scenario" Hat.Rex.ScenarioSpec.spec
