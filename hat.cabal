@@ -364,11 +364,13 @@ test-suite hat-test
         Hat.PtyDriver
         Hat.Rex.ComposeSpec
         Hat.Rex.ConnSpec
+        Hat.Rex.AttachSpec
         Hat.Rex.ControlSpec
         Hat.Rex.Corpus
         Hat.Rex.DataSpec
         Hat.Rex.LayoutSpec
         Hat.Rex.LogSpec
+        Hat.Rex.ReplayServer
         Hat.Rex.ReplaySpec
         Hat.Rex.ScenarioSpec
         Hat.Rex.SessionSpec
