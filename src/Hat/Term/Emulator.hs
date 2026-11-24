@@ -87,10 +87,10 @@ module Hat.Term.Emulator
     , cursorPendingWrap
     ) where
 
-import Control.Concurrent.Async (wait, waitSTM, withAsync)
+import Control.Concurrent.Async (asyncWithUnmask, wait, waitSTM)
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
-import Control.Exception (bracket, evaluate, finally, mask_, onException)
+import Control.Exception (bracket, evaluate, finally, mask, onException)
 import Control.Monad (filterM, forM, unless, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
@@ -333,8 +333,12 @@ fromSnapshot limit nextChunk = do
             atomically (writeTVar abandoned True)
             (t, _) <- wait worker
             unless (t == nullPtr) (c_free t)
-    withAsync decode $ \worker -> do
-        ((t, consumed), chunks) <- serve worker [] `onException` giveUp worker
+    -- Masked from the decoder's start to the terminal's wrapping, but for
+    -- the serving: however this thread is stopped, the decoder is told to
+    -- give up and what it made is freed.
+    mask $ \restore -> do
+        worker <- asyncWithUnmask (\unmask -> unmask decode)
+        ((t, consumed), chunks) <- restore (serve worker []) `onException` giveUp worker
         given <- readIORef handed
         if | t == nullPtr && any B.null chunks ->
                pure (Left "the terminal stream ended inside its snapshot")
@@ -343,7 +347,7 @@ fromSnapshot limit nextChunk = do
            | consumed > given -> do
                c_free t
                pure (Left "the snapshot decoder read past the bytes it was given")
-           | otherwise -> mask_ $ do
+           | otherwise -> do
                e <- wrapTerminal t (newHistory limit) freshState
                    PaletteDefaults { builtin = Nothing, applied = Map.empty }
                    noColours

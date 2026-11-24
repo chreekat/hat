@@ -1,6 +1,9 @@
 module Hat.Rex.ReplaySpec (spec) where
 
-import Control.Monad (forM_)
+import Control.Concurrent (yield)
+import Control.Concurrent.Async (async, cancel)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
+import Control.Monad (forM_, replicateM_)
 import Data.Aeson qualified as Aeson
 import Data.Aeson.Types (parseEither, withObject, (.:))
 import Data.ByteString (ByteString)
@@ -10,6 +13,7 @@ import Data.IORef
 import Data.List (dropWhileEnd)
 import Data.Text (Text)
 import Data.Text qualified as T
+import System.Timeout (timeout)
 import Test.Hspec
 
 import Hat.Geometry (Size (..))
@@ -81,6 +85,31 @@ spec = describe "Rex stream replay (revision 19 capture)" $ do
         next <- chunked [B.take 500 stream]
         (fmap (const ()) <$> fromSnapshot 2000 next)
             `shouldReturn` Left "the terminal stream ended inside its snapshot"
+
+    it "can be abandoned while it waits for more of the snapshot" $ do
+        stream <- fixture "stream.bin"
+        forM_ [1, 100, 500, 1100] $ \n -> do
+            asked <- newEmptyMVar
+            never <- newEmptyMVar
+            next <- chunked [B.take n stream]
+            -- The stream stalls after its first bytes.
+            let stalling = next >>= \c ->
+                    if B.null c then putMVar asked () >> takeMVar never else pure c
+            reading <- async (fromSnapshot 2000 stalling)
+            takeMVar asked
+            timeout 5_000_000 (cancel reading) `shouldReturn` Just ()
+
+    it "can be abandoned at any moment from its start" $ do
+        never <- newEmptyMVar
+        -- Each cancel lands a little later in the decode's setup than the
+        -- one before, until one finds it waiting for the stream.
+        r <- timeout 5_000_000 $ forM_ [0 .. 1000 :: Int] $ \i -> do
+            started <- newEmptyMVar
+            reading <- async (putMVar started () >> fromSnapshot 2000 (takeMVar never))
+            takeMVar started
+            replicateM_ (i `mod` 100) yield
+            cancel reading
+        r `shouldBe` Just ()
 
     it "refuses bytes that are no snapshot" $ do
         next <- chunked [B.replicate 4096 0x41]
