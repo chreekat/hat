@@ -278,7 +278,7 @@ showPane dialect control sid early nextStream nonce emu leftover = do
         onWinch = Catch $ do
             sz <- ttySize
             atomically (writeTVar size sz >> touch)
-        mirror carry bs = mirrorChunk nonce emu carry bs <* atomically touch
+        mirror carry bs = fmap fst <$> mirrorChunk nonce emu carry bs <* atomically touch
         follow carry = nextStream >>= \case
             GotBinary bs -> mirror carry bs >>= either (pure . refuse) follow
             GotText _ -> follow carry

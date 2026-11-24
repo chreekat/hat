@@ -47,7 +47,7 @@ mirror nonce chunks = do
         Right (emu, leftover) -> do
             let follow carry bs = mirrorChunk nonce emu carry bs >>= \case
                     Left e -> pure (Left e)
-                    Right carry' -> next >>= \c ->
+                    Right (carry', _) -> next >>= \c ->
                         if B.null c then pure (Right emu) else follow carry' c
             follow noCarry leftover
 

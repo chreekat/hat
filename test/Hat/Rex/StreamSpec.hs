@@ -4,6 +4,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as B8
 import Data.List (mapAccumL)
+import Data.Map.Strict qualified as Map
 import Test.Hspec
 import Test.Hspec.QuickCheck (prop)
 import Test.QuickCheck
@@ -11,6 +12,7 @@ import Test.QuickCheck
 import Hat.Geometry (Size (..))
 import Hat.Rex.Data (Nonce (..))
 import Hat.Rex.Stream
+import Hat.Term.Cell (Color (..))
 
 -- | The r19 capture's channel nonce and where its snapshot ends
 -- (@stream_meta.json@).
@@ -84,6 +86,31 @@ spec = describe "Rex terminal stream" $ do
     it "carries a message type it does not know" $
         pieces nonce [rex nonce "{\"type\":\"sparkle\",\"n\":1}"]
             `shouldBe` [RexMessage (UnknownStreamMessage "sparkle")]
+
+    it "reads a theme's colours, set or built in" $ do
+        pieces nonce [rex nonce
+                "{\"type\":\"theme\",\"foreground\":\"#d6deeb\",\"background\":\"011627\",\
+                \\"cursor\":\"#80a4c2\",\"palette\":[\"1=#ef5350\",\"255=000001\"]}"]
+            `shouldBe` [RexMessage (ThemeSet Theme
+                { foreground = RGB 0xd6 0xde 0xeb, background = RGB 0x01 0x16 0x27
+                , palette = Map.fromList [(1, RGB 0xef 0x53 0x50), (255, RGB 0 0 1)] })]
+        pieces nonce [rex nonce "{\"type\":\"theme\",\"foreground\":\"\",\"palette\":null}"]
+            `shouldBe` [RexMessage (ThemeSet Theme
+                { foreground = DefaultColor, background = DefaultColor, palette = Map.empty })]
+
+    it "fails the stream on a theme colour it cannot read" $ do
+        let failed json = pieces nonce [rex nonce json] `shouldSatisfy` \case
+                [StreamError _] -> True
+                _ -> False
+        failed "{\"type\":\"theme\",\"foreground\":\"blue\"}"
+        failed "{\"type\":\"theme\",\"background\":\"#12345\"}"
+        failed "{\"type\":\"theme\",\"palette\":[\"256=000000\"]}"
+
+    it "reads a program's exit, with or without a code" $ do
+        pieces nonce [rex nonce "{\"type\":\"child_exited\",\"exit_code\":3}"]
+            `shouldBe` [RexMessage (ChildExited (Just 3))]
+        pieces nonce [rex nonce "{\"type\":\"child_exited\"}"]
+            `shouldBe` [RexMessage (ChildExited Nothing)]
 
     it "fails the stream on a resize it cannot read" $
         pieces nonce [rex nonce "{\"type\":\"resize\",\"cols\":\"wide\"}"] `shouldSatisfy` \case
