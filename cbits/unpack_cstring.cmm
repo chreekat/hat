@@ -1,0 +1,68 @@
+/* Entry code for String literals, in place of the runtime's own.
+ *
+ * GHC compiles a top-level String literal to a CAF whose entry code is the
+ * runtime's stg_unpack_cstring (stg_unpack_cstring_utf8 for a literal that
+ * is not ASCII); the link redirects every such closure here instead (see
+ * the ld-options in hat.cabal). This is rts/StgStdThunks.cmm of GHC 9.10.3
+ * but for the order of the first two steps, which is GHC's own fix of its
+ * issue #27272.
+ *
+ * It is written against that runtime's internals -- the closure's layout
+ * and the name unpackCString# is linked by -- so a compiler that changes
+ * them fails to build this file: the moment to check whether its runtime
+ * carries the fix, and to delete this.
+ */
+
+#include "Cmm.h"
+
+import CLOSURE ghczmprim_GHCziCString_unpackCStringzh_info;
+import CLOSURE ghczmprim_GHCziCString_unpackCStringUtf8zh_info;
+#if !defined(UnregisterisedCompiler)
+import CLOSURE STK_CHK_ctr;
+import CLOSURE stg_bh_upd_frame_info;
+#endif
+
+#define UPDATE_FRAME_FIELDS(w_,p_,info_ptr,ccs,p2,updatee)      \
+                 w_ info_ptr,                                   \
+                 PROF_HDR_FIELDS(w_,ccs,p2)                     \
+                 p_ updatee
+
+INFO_TABLE(__wrap_stg_unpack_cstring, 0, 0, THUNK_STATIC, "stg_unpack_cstring", "stg_unpack_cstring")
+    (P_ node)
+{
+    // Before newCAF: a thread that owns the literal's black hole must
+    // have its update frame on the stack whenever it can be descheduled.
+    STK_CHK_NP(node);
+    W_ newCAF_ret;
+    (newCAF_ret) = ccall newCAF(BaseReg "ptr", node "ptr");
+
+    if (newCAF_ret == 0) {
+        // Another thread claimed the CAF first; node is an indirection now.
+        ENTER(node);
+    } else {
+        W_ str;
+        str = StgThunk_payload(node, 2);
+        push (UPDATE_FRAME_FIELDS(,,stg_bh_upd_frame_info, CCCS, 0, newCAF_ret)) {
+            jump %ENTRY_CODE(ghczmprim_GHCziCString_unpackCStringzh_info)(node, str);
+        }
+    }
+}
+
+INFO_TABLE(__wrap_stg_unpack_cstring_utf8, 0, 0, THUNK_STATIC, "stg_unpack_cstring_utf8", "stg_unpack_cstring_utf8")
+    (P_ node)
+{
+    // See __wrap_stg_unpack_cstring.
+    STK_CHK_NP(node);
+    W_ newCAF_ret;
+    (newCAF_ret) = ccall newCAF(BaseReg "ptr", node "ptr");
+
+    if (newCAF_ret == 0) {
+        ENTER(node);
+    } else {
+        W_ str;
+        str = StgThunk_payload(node, 2);
+        push (UPDATE_FRAME_FIELDS(,,stg_bh_upd_frame_info, CCCS, 0, newCAF_ret)) {
+            jump %ENTRY_CODE(ghczmprim_GHCziCString_unpackCStringUtf8zh_info)(node, str);
+        }
+    }
+}

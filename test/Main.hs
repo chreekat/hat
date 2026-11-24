@@ -29,6 +29,7 @@ import Hat.Rex.ControlSpec qualified
 import Hat.Rex.DataSpec qualified
 import Hat.Rex.LayoutSpec qualified
 import Hat.Rex.LogSpec qualified
+import Hat.RtsSpec qualified
 import Hat.ScopeSpec qualified
 import Hat.Rex.PaneSpec qualified
 import Hat.Rex.AttachSpec qualified
@@ -123,6 +124,7 @@ main = withWatchdog 90 $ hspec $ labelItems $ parallel $ do
     -- suite's heaviest.
     describe "integration" Hat.IntegrationSpec.spec
     describe "Hat.Path" Hat.PathSpec.spec
+    describe "Hat.Rts" Hat.RtsSpec.spec
     describe "Hat.Model.PasteBuffers" Hat.Model.PasteBuffersSpec.spec
     describe "Hat.Debug" Hat.DebugSpec.spec
     describe "Hat.Bench.Linear" Hat.Bench.LinearSpec.spec

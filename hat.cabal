@@ -35,6 +35,12 @@ common defaults
         OverloadedStrings
     if flag(profiling) || flag(ghc-debug)
         ghc-options: -finfo-table-map -fdistinct-constructor-tables
+    -- Every component, so that no binary runs the runtime's own entry code
+    -- for String literals. See cbits/unpack_cstring.cmm.
+    cmm-sources:        cbits/unpack_cstring.cmm
+    ld-options:
+        -Wl,--wrap=stg_unpack_cstring_info
+        -Wl,--wrap=stg_unpack_cstring_utf8_info
 
 -- Warnings are mandatory: -Weverything -Werror, with a curated set of
 -- exemptions. -Wno-* silences noise; -Wno-error=* keeps a warning
@@ -365,6 +371,7 @@ test-suite hat-test
         Hat.LogSpec
         Hat.PathSpec
         Hat.PtyDriver
+        Hat.RtsSpec
         Hat.ScopeSpec
         Hat.Rex.ComposeSpec
         Hat.Rex.ConnSpec
