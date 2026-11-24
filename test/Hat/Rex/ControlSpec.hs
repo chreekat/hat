@@ -90,12 +90,24 @@ spec = describe "Rex control protocol" $ do
                 }
             (decodeTicket <$> payload "3") `shouldReturn` Right "<redacted>"
 
-        it "reads the events that end a session" $ do
+        it "reads the events hat acts on, each with its place" $ do
             msgs <- transcript "r19"
-            let events = [ e | (ServerToClient, v) <- msgs
-                         , Right (EventMessage e) <- [decodeValue v] ]
-            filter known events `shouldBe`
-                [ SessionEvent sid (BlockClosed bid), SessionDestroyed sid ]
+            let events = [ (n, e) | (ServerToClient, v) <- msgs
+                         , Right (EventMessage n e) <- [decodeValue v] ]
+            map fst events `shouldBe` [1 .. 6]
+            filter (known . snd) events `shouldBe`
+                [ (5, SessionEvent sid (ViewChanged 2)), (6, SessionDestroyed sid) ]
+
+        it "reads the view session.view gives as the one the attach gave" $ do
+            msgs <- transcript "r19"
+            let payload n = [ p | (ServerToClient, v) <- msgs
+                            , Right (ResponseMessage r) <- [decodeValue v], r.id == n
+                            , Right p <- [r.result] ]
+            map decodeView (payload "6") `shouldBe` map decodeAttach (payload "2")
+
+        it "writes a view request as recorded" $ do
+            sent <- map snd . filter ((== ClientToServer) . fst) <$> transcript "r19"
+            request 6 (sessionView sid) `shouldBe` sent !! 6
 
     describe "welcome" $ do
         let welcome rev = Welcome { protocol = "rex.control.v1", revision = rev }
@@ -122,11 +134,11 @@ spec = describe "Rex control protocol" $ do
 
         it "carries events it does not know, in or out of a session" $ do
             decodeValue (event "hosts_changed" (object []))
-                `shouldBe` Right (EventMessage (UnknownEvent "hosts_changed"))
+                `shouldBe` Right (EventMessage 7 (UnknownEvent "hosts_changed"))
             decodeValue (event "session_event" (object
                     [ "session_id" .= sid
                     , "event" .= object ["type" .= ("window_created" :: Text), "payload" .= object []] ]))
-                `shouldBe` Right (EventMessage (SessionEvent sid (UnknownSessionEvent "window_created")))
+                `shouldBe` Right (EventMessage 7 (SessionEvent sid (UnknownSessionEvent "window_created")))
 
         it "ignores fields it does not know" $
             decodeValue (object
@@ -134,7 +146,30 @@ spec = describe "Rex control protocol" $ do
                     , "payload" .= object
                         [ "type" .= ("session_destroyed" :: Text)
                         , "payload" .= object ["session_id" .= sid, "why" .= ("x" :: Text)] ] ])
-                `shouldBe` Right (EventMessage (SessionDestroyed sid))
+                `shouldBe` Right (EventMessage 7 (SessionDestroyed sid))
+
+        it "reads a terminal's title change, and no other block event" $ do
+            let blockEvent creator name fields = event "session_event" (object
+                    [ "session_id" .= sid
+                    , "event" .= object
+                        [ "type" .= ("block_event" :: Text)
+                        , "payload" .= object
+                            [ "block_id" .= bid, "creator_name" .= (creator :: Text)
+                            , "name" .= (name :: Text), "payload" .= fields ] ] ])
+            decodeValue (blockEvent "com.superlogical.terminal" "title_changed"
+                    (object ["title" .= ("vi" :: Text), "owner" .= Aeson.Null]))
+                `shouldBe` Right (EventMessage 7 (SessionEvent sid (TitleChanged bid "vi")))
+            decodeValue (blockEvent "com.superlogical.terminal" "bell" (object []))
+                `shouldBe` Right (EventMessage 7 (SessionEvent sid (UnknownSessionEvent "block_event")))
+            decodeValue (blockEvent "com.example.other" "title_changed" (object []))
+                `shouldBe` Right (EventMessage 7 (SessionEvent sid (UnknownSessionEvent "block_event")))
+
+        it "reads a dropped event, with the session it was about" $ do
+            decodeValue (event "event_dropped" (object
+                    ["event_type" .= ("block_event" :: Text), "session_id" .= sid]))
+                `shouldBe` Right (EventMessage 7 (EventDropped (Just sid)))
+            decodeValue (event "event_dropped" (object ["event_type" .= ("hosts_changed" :: Text)]))
+                `shouldBe` Right (EventMessage 7 (EventDropped Nothing))
 
         it "reads a failed request's message, whatever its code" $
             decodeValue (object
@@ -142,19 +177,27 @@ spec = describe "Rex control protocol" $ do
                     , "error" .= object
                         [ "code" .= ("from_the_future" :: Text), "message" .= ("no" :: Text)
                         , "status" .= (404 :: Int) ] ])
-                `shouldBe` Right (ResponseMessage Response { id = "2", result = Left "no" })
+                `shouldBe` Right (ResponseMessage Response { id = "2", seq = 0, result = Left "no" })
 
         it "needs only the fields hat acts on" $ do
             decodeValue (object
                     [ "type" .= ("response" :: Text), "id" .= ("2" :: Text)
                     , "error" .= object ["message" .= ("no" :: Text)] ])
-                `shouldBe` Right (ResponseMessage Response { id = "2", result = Left "no" })
+                `shouldBe` Right (ResponseMessage Response { id = "2", seq = 0, result = Left "no" })
+            decodeValue (object
+                    [ "type" .= ("event" :: Text), "seq" .= (3 :: Int)
+                    , "payload" .= object
+                        [ "type" .= ("session_destroyed" :: Text)
+                        , "payload" .= object ["session_id" .= sid] ] ])
+                `shouldBe` Right (EventMessage 3 (SessionDestroyed sid))
+
+        it "refuses an event that does not say its place" $
             decodeValue (object
                     [ "type" .= ("event" :: Text)
                     , "payload" .= object
                         [ "type" .= ("session_destroyed" :: Text)
                         , "payload" .= object ["session_id" .= sid] ] ])
-                `shouldBe` Right (EventMessage (SessionDestroyed sid))
+                `shouldSatisfy` isLeft
 
         it "takes absent or null lists as empty and an absent label as none" $ do
             let bare layers = View

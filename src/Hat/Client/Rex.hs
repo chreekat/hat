@@ -88,7 +88,7 @@ runRexAttach target = do
                     withLog logDir (streamLogName bid) $ \streamLog ->
                     withConnection path "/api/data" "rex.data.terminal.v1" $ \stream ->
                     openStream stream streamLog ticket `andThen` \(nonce, emu, leftover) ->
-                        showPane dialect control sid bid early
+                        showPane dialect control sid early
                             (recvStream stream streamLog) nonce emu leftover
 
 -- | A control connection, and where its messages are recorded.
@@ -192,7 +192,7 @@ attachPane control wanted = do
         next = recvControl control >>= \case
             GotText bs -> case decodeServerMessage bs of
                 Left e -> pure (Left (refuse ("unreadable Rex message: " <> e)))
-                Right (EventMessage ev) -> modifyIORef' early (ev :) >> next
+                Right (EventMessage _ ev) -> modifyIORef' early (ev :) >> next
                 Right (UnknownMessage _) -> next
                 Right msg -> pure (Right msg)
             GotBinary _ -> next
@@ -261,15 +261,16 @@ streamOutcome :: Received -> ExitReason
 streamOutcome = \case
     PeerClosed c -> case streamEnd c of
         PaneGone -> SessionEnded
+        StreamStale -> refuse "the pane's stream has to be opened again"
         StreamBroken why -> refuse why
     other -> ended other
 
 -- | Draw the pane over the whole terminal and follow its stream until
 -- something ends the attach.
 showPane
-    :: Dialect -> Logged -> SessionId -> BlockId -> [Event]
+    :: Dialect -> Logged -> SessionId -> [Event]
     -> IO Received -> Nonce -> Emulator -> ByteString -> IO ExitReason
-showPane dialect control sid bid early nextStream nonce emu leftover = do
+showPane dialect control sid early nextStream nonce emu leftover = do
     size <- newTVarIO =<< ttySize
     -- Bumped by whatever changes what a frame would show.
     dirty <- newTVarIO (1 :: Int)
@@ -283,12 +284,12 @@ showPane dialect control sid bid early nextStream nonce emu leftover = do
             GotText _ -> follow carry
             other -> pure (streamOutcome other)
         events = \case
-            ev : _ | endsAttach sid bid ev -> pure SessionEnded
+            ev : _ | endsAttach sid ev -> pure SessionEnded
             _ : rest -> events rest
             [] -> recvControl control >>= \case
                 GotText bs -> case decodeServerMessage bs of
                     Left e -> pure (refuse ("unreadable Rex message: " <> e))
-                    Right (EventMessage ev) -> events [ev]
+                    Right (EventMessage _ ev) -> events [ev]
                     Right _ -> events []
                 GotBinary _ -> events []
                 other -> pure (ended other)

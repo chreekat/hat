@@ -16,6 +16,7 @@ module Hat.Rex.Control
     , requestId
     , sessionList
     , sessionAttach
+    , sessionView
     , dataConnect
       -- * Server to client
     , ServerMessage (..)
@@ -29,6 +30,7 @@ module Hat.Rex.Control
     , SessionEntry (..)
     , decodeSessionList
     , decodeAttach
+    , decodeView
     , decodeTicket
     ) where
 
@@ -96,6 +98,12 @@ sessionAttach sid = Call
     , payload = Just (object ["session_id" .= sid])
     }
 
+sessionView :: SessionId -> Call
+sessionView sid = Call
+    { method = "session.view"
+    , payload = Just (object ["session_id" .= sid])
+    }
+
 -- | Ask for a ticket to a block's terminal stream.
 dataConnect :: SessionId -> BlockId -> Call
 dataConnect sid bid = Call
@@ -111,7 +119,8 @@ dataConnect sid bid = Call
 data ServerMessage
     = WelcomeMessage Welcome
     | ResponseMessage Response
-    | EventMessage Event
+    | EventMessage Int Event
+        -- ^ with its place among the connection's events, counted from 1
     | UnknownMessage Text     -- ^ a @type@ from a newer server
     deriving (Eq, Show)
 
@@ -123,6 +132,9 @@ data Welcome = Welcome
 
 data Response = Response
     { id :: Text
+    , seq :: Int
+        -- ^ the place of the last event the result takes into account; 0
+        -- when it takes none, or says nothing of it
     , result :: Either Text Value  -- ^ the result, or the server's words for why there is none
     }
     deriving (Eq, Show)
@@ -130,11 +142,15 @@ data Response = Response
 data Event
     = SessionDestroyed SessionId
     | SessionEvent SessionId SessionEvent
+    | EventDropped (Maybe SessionId)
+        -- ^ an event too large to send, and the session it was about, if
+        -- it was about one
     | UnknownEvent Text
     deriving (Eq, Show)
 
 data SessionEvent
-    = BlockClosed BlockId
+    = ViewChanged Int  -- ^ the revision the session's view now has
+    | TitleChanged BlockId Text  -- ^ a terminal's new title
     | UnknownSessionEvent Text
     deriving (Eq, Show)
 
@@ -163,20 +179,28 @@ decodeServerMessage bs = first T.pack $
             pure (WelcomeMessage Welcome { protocol, revision })
         "response" -> do
             rid <- o .: "id"
+            rseq <- o .:? "seq" .!= 0
             merr <- o .:? "error"
             result <- case merr of
                 Just e -> Left <$> withObject "error" (.: "message") e
                 Nothing -> Right . fromMaybe (object []) <$> o .:? "payload"
-            pure (ResponseMessage Response { id = rid, result })
-        "event" -> EventMessage <$> (o .: "payload" >>= named event)
+            pure (ResponseMessage Response { id = rid, seq = rseq, result })
+        "event" -> EventMessage <$> o .: "seq" <*> (o .: "payload" >>= named event)
         other -> pure (UnknownMessage other)
     event name o = case name of
         "session_destroyed" -> SessionDestroyed <$> o .: "session_id"
         "session_event" ->
             SessionEvent <$> o .: "session_id" <*> (o .: "event" >>= named sessionEvent)
+        "event_dropped" -> EventDropped <$> o .:? "session_id"
         _ -> pure (UnknownEvent name)
     sessionEvent name o = case name of
-        "block_closed" -> BlockClosed <$> o .: "block_id"
+        "session_view_changed" -> ViewChanged <$> o .: "revision"
+        "block_event" -> do
+            creator <- o .:? "creator_name"
+            blockEvent <- o .: "name"
+            if creator == Just terminalCreator && blockEvent == ("title_changed" :: Text)
+                then TitleChanged <$> o .: "block_id" <*> (o .: "payload" >>= (.: "title"))
+                else pure (UnknownSessionEvent name)
         _ -> pure (UnknownSessionEvent name)
 
 -- | Read an event's envelope: its name in @type@, its fields in @payload@.
@@ -207,6 +231,10 @@ decodeSessionList = resultOf "session.list" $ \o -> do
 -- | The result of 'sessionAttach': the session's view.
 decodeAttach :: Value -> Either Text View
 decodeAttach = resultOf "session.attach" $ \o -> o .: "view" >>= parseView
+
+-- | The result of 'sessionView'.
+decodeView :: Value -> Either Text View
+decodeView = first T.pack . parseEither parseView
 
 -- | The result of 'dataConnect': the ticket, still in base64url.
 decodeTicket :: Value -> Either Text Text
