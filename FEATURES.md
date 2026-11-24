@@ -239,6 +239,12 @@ Tmux-resurrect-equivalent save/restore — and a future native `hat save` /
   or my layout breaks.
 - **Logging**: `tmux -v` server/client/output logs. Invaluable for debugging
   Hat itself even if no user ever uses it.
+- **Attaching to a Rex server** (`hat attach --rex <socket>`). Hat's client
+  as a client of Superlogical's Rex, with no hat server involved: a Rex
+  session's active window with all its panes, borders and a status line,
+  following splits, closes, zoom, focus and window switches made elsewhere.
+  Read-only so far: nothing typed reaches a pane (`C-b d` or `q` detaches),
+  and panes keep the sizes their Rex owner gave them.
 
 ## Explicitly *not* P0/P1 for me
 

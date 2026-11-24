@@ -148,25 +148,52 @@ Almost no logic lives there. **(inferred.)**
 [Rex](https://www.superlogical.com/rex) server instead of a hat server. Rex
 ships terminal *state* (a libghostty snapshot, then the raw pty stream) and
 a layout, not frames, so in this mode the client emulates and draws
-locally: `Hat.Client.Rex` holds a libghostty terminal for the pane it
-shows, born from the server's snapshot (`Emulator.fromSnapshot`) and fed
-the stream as it is (`Emulator.feedMirror`), and draws it with the same
-pure frame differ and ANSI encoder the hat server's frames go through.
+locally. It shows one session's active window, read-only: it sends no
+input and asks for no sizes, so each pane's terminal keeps the size its
+owner gave it and is clipped or padded to its place.
 
-- No hat server is involved, and Rex panes never enter a hat session.
-- The client still holds no durable state: a reattach starts over from a
-  fresh snapshot.
+- No hat server is involved, and Rex panes never enter a hat session. What
+  Rex calls a block is a pane here wherever one is shown; things tmux has
+  no word for keep Rex's (a floating layer).
+- The client still holds no durable state: a reattach starts over from
+  fresh snapshots.
 - The protocol codec is the pure `Hat.Rex.*` modules, split by protocol
   layer (control messages, session view, data handshake, terminal
   stream). Nothing in them depends on `Hat.Client.Rex`.
+- `Hat.Rex.Session` is the client's state as a pure machine: it takes the
+  server's events and views and says what to do (fetch the view, open or
+  close a pane's stream). The view is only ever replaced whole by a newer
+  revision; events say that it changed, not how.
+- `Hat.Rex.Layout` turns a window's split tree, given in fractions, into
+  cell rectangles with exactly one border cell between the sides of a
+  split. `Hat.Rex.Compose` draws the frame from those with the scene,
+  compositor and status formats the hat server draws its own windows
+  with, under hat's default options: Rex mode reads no hat or tmux
+  configuration.
+- `Hat.Client.Rex` is the shell around them. One thread follows the
+  session and makes every request, so the order of an attach's requests
+  depends on the server's messages alone, which is what lets a recorded
+  attach be replayed. Each shown pane has a thread of its own holding its
+  data connection and its libghostty terminal, born from the server's
+  snapshot (`Emulator.fromSnapshot`) and fed the stream as it is
+  (`Emulator.feedMirror`). A stream the server says to reconnect, or that
+  drops, is opened again with a new ticket and a fresh snapshot; the
+  control connection is not resumed, so losing it ends the attach.
 - Rex endpoints are a transport decision apart from hat's own wire, which
   stays Unix-socket only. Today a Rex endpoint is a Unix socket too, spoken
   to through the `websockets` library; a `wss://` endpoint would add a TLS
   client beside it.
-- `HAT_REX_LOG=<dir>` records an attach: `control.jsonl` (one control
-  message per line, tickets and reconnect tokens redacted) and each
-  pane's raw stream, in the layout of the corpus under
-  `test/fixtures/rex/`.
+- `HAT_REX_LOG=<dir>` records an attach in the layout of the scenarios
+  under `test/fixtures/rex/`: `control.jsonl` (one control message per
+  line, tickets and reconnect tokens redacted) and, for each data
+  connection, `stream-<n>.bin` (its bytes) with `stream-<n>.jsonl` (its
+  channel nonce and where each message ended), `<n>` being the id of the
+  `data.connect` request that opened it.
+- Two suites exercise the wiring. The default one runs the real binary
+  against `Hat.Rex.ReplayServer`, which replays a recorded scenario and
+  knows nothing of the protocol. `hat-rex-live` drives a real Rex server
+  and is opt-in (`HAT_REX=1`, `HAT_REX_BIN`); it is also how a scenario is
+  recorded (`HAT_REX_CAPTURE`).
 
 The boundary's compatibility rule is in CLAUDE.md's table.
 
