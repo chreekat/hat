@@ -6,7 +6,6 @@ module Hat.Rex.Compose
     ( PaneContent (..)
     , noticeContent
     , rexFrame
-    , windowArea
     , statusRows
     ) where
 

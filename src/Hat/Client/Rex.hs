@@ -277,21 +277,24 @@ data PaneLive
 data MirroredPane = MirroredPane
     { thread :: Async ()
     , live :: TVar PaneLive
-    , ticket :: TMVar (Either Text (Int, Ticket))
-        -- ^ the answer to the pane's latest @data.connect@ with the
-        -- request's number, or why there is no ticket
+    , ticket :: TicketSlot
     }
+
+-- | Where a pane finds the answer to the @data.connect@ made for it: the
+-- ticket with the request's number, or why there is none.
+type TicketSlot = TMVar (Either Text (Int, Ticket))
 
 -- | What the thread following the session waits on.
 data Inbox
     = ServerSaid ServerMessage
     | ControlEnded ExitReason
-    | WantsTicket BlockId  -- ^ a pane's stream has to be opened again
+    | WantsTicket BlockId TicketSlot
+        -- ^ the pane with this slot needs its stream opened again
 
 -- | What a request under way will be answered with.
 data Awaited
     = AwaitView
-    | AwaitTicket BlockId Int  -- ^ for a pane, by the request of a number
+    | AwaitTicket TicketSlot Int  -- ^ for a pane, by the request of a number
 
 -- | Draw the session's active window and follow the session until
 -- something ends the attach.
@@ -320,9 +323,9 @@ showSession server dialect control session0 effects0 early = do
             FetchView -> ask (sessionView sid) (const AwaitView)
             OpenStream bid -> do
                 pane <- openPane server (atomically touch)
-                    (atomically (writeTQueue inbox (WantsTicket bid))) bid
+                    (atomically . writeTQueue inbox . WantsTicket bid) bid
                 atomically (modifyTVar' panes (Map.insert bid pane))
-                ask (dataConnect sid bid) (AwaitTicket bid)
+                ask (dataConnect sid bid) (AwaitTicket pane.ticket)
             -- Waits for the pane's connection to be closed: the server
             -- gives a client one stream of a block at a time.
             CloseStream bid -> do
@@ -334,16 +337,18 @@ showSession server dialect control session0 effects0 early = do
             Just AwaitView -> pure $ case r.result >>= decodeView of
                 Left why -> Left (refuse ("session.view: " <> why))
                 Right v -> Right (applyView r.seq v s)
-            Just (AwaitTicket bid n) -> do
-                mpane <- Map.lookup bid <$> readTVarIO panes
-                forM_ mpane $ \pane -> atomically . writeTMVar pane.ticket $
+            Just (AwaitTicket slot n) -> do
+                atomically . writeTMVar slot $
                     (n,) <$> (r.result >>= decodeTicket >>= ticketFromText)
                 pure (Right (Step s []))
         follow s = atomically (readTQueue inbox) >>= \case
             ControlEnded why -> pure why
-            WantsTicket bid -> do
-                mirrored <- Map.member bid <$> readTVarIO panes
-                when mirrored (ask (dataConnect sid bid) (AwaitTicket bid))
+            -- Only for the pane now mirroring the block: one closed since
+            -- it asked has no use for a ticket.
+            WantsTicket bid slot -> do
+                current <- Map.lookup bid <$> readTVarIO panes
+                when (fmap (.ticket) current == Just slot)
+                    (ask (dataConnect sid bid) (AwaitTicket slot))
                 follow s
             ServerSaid (EventMessage at ev) -> advance (applyEvent at ev s)
             ServerSaid (ResponseMessage r) -> answer s r >>= either pure advance
@@ -432,10 +437,11 @@ data StreamFate
 
 -- | Start mirroring a pane's terminal. The pane waits for a ticket, opens
 -- the stream it is for and follows it; it calls the first action whenever
--- what it shows has changed, and the second when it needs another ticket,
--- which it does when a stream that had begun is cut short. A stream that
--- cannot begin, or cannot be followed, leaves the pane saying why.
-openPane :: Server -> IO () -> IO () -> BlockId -> IO MirroredPane
+-- what it shows has changed, and the second, with its ticket slot, when it
+-- needs another ticket, which it does when a stream that had begun is cut
+-- short. A stream that cannot begin, or cannot be followed, leaves the
+-- pane saying why.
+openPane :: Server -> IO () -> (TicketSlot -> IO ()) -> BlockId -> IO MirroredPane
 openPane server touch askAgain bid = do
     live <- newTVarIO Opening
     ticket <- newEmptyTMVarIO
@@ -445,7 +451,7 @@ openPane server touch askAgain bid = do
             Right (n, t) -> mirrorStream server touch bid live n t >>= \case
                 Left why -> failed why
                 Right PaneClosed -> pure ()
-                Right Reopen -> askAgain >> streams
+                Right Reopen -> askAgain ticket >> streams
     thread <- async (handle (\(e :: IOException) -> failed (T.pack (displayException e))) streams)
     pure MirroredPane { thread, live, ticket }
 
