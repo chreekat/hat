@@ -2,14 +2,10 @@
 module Hat.IntegrationSpec (spec) where
 
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (Async, async, cancel, concurrently, link)
-import Control.Concurrent.STM
-    (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, retry,
-     writeTVar)
+import Control.Concurrent.Async (concurrently)
 import Control.Exception
-    (IOException, SomeException, bracket, catch, evaluate, finally, throwIO,
-     try)
-import Control.Monad (filterM, forM, forM_, unless, when)
+    (IOException, SomeException, bracket, catch, evaluate, finally, throwIO)
+import Control.Monad (filterM, forM, forM_, unless)
 import Data.Char (chr)
 import Data.List qualified as List
 import Data.ByteString qualified as B
@@ -18,19 +14,18 @@ import Data.IORef
 import System.Directory
     (createDirectoryIfMissing, createFileLink, doesFileExist, getFileSize,
      listDirectory, removeDirectoryRecursive)
-import System.Environment (getExecutablePath, lookupEnv)
+import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
-import System.IO (Handle, SeekMode (..), hClose, hSetBuffering, BufferMode (..))
+import System.IO (SeekMode (..), hClose)
 import System.Posix.Files (readSymbolicLink)
-import System.Posix.IO (closeFd, fdToHandle, handleToFd)
+import System.Posix.IO (closeFd, handleToFd)
 import System.Posix.IO qualified as PIO
 import System.Posix.Process (ProcessStatus (..), getProcessID)
 import System.Posix.Signals (Signal, nullSignal, sigKILL, sigTERM, signalProcess)
 import System.Mem
 import System.Posix.Temp (mkdtemp)
 import System.Posix.Terminal
-    ( TerminalMode (..), TerminalState (Immediately), getTerminalAttributes
-    , openPseudoTerminal, setTerminalAttributes, terminalMode )
+    (TerminalMode (..), getTerminalAttributes, terminalMode)
 import System.Process qualified as P
 import System.Timeout (timeout)
 import Test.HUnit.Lang
@@ -42,14 +37,14 @@ import Data.Text qualified as T
 import Data.Vector qualified as V
 import Network.Socket qualified as N
 
-import Data.Maybe (fromMaybe, isJust, mapMaybe)
+import Data.Maybe (isJust, mapMaybe)
 import System.FilePath (takeDirectory, takeFileName, (</>))
 import Hat.Geometry
 import Hat.Model.Ids (PaneId (..))
 import Hat.Model.PaneKind (PaneKind (..))
 import Hat.Server.Persist (PaneSnap (..), SessionSnap (..), Snapshot (..), WindowSnap (..))
 import Hat.Server.Persist qualified as Persist
-import Hat.Term.Pty (setWinsize)
+import Hat.PtyDriver
 import Hat.TestSupport (bashPath)
 import Hat.Server.Layout (fitLayout, singlePane)
 import Hat.Server.LayoutString (emitLayout)
@@ -84,28 +79,6 @@ harnessEnv h = ("HAT_TEST_OWNER", h.ownerPid) : persisting
 -- The private store directory and file for a persistence-enabled Hat.
 storeDir :: Hat -> FilePath
 storeDir h = h.home </> "store"
-
--- PATH for spawned shells and the hat binary. Prepends the flake's
--- test-only tools (vim, htop via @HAT_TEST_TOOLS@) so the suite spawns
--- pinned binaries even though they are kept off the interactive PATH
--- (bug d9); falls back to the ambient PATH for everything else.
-testPath :: IO String
-testPath = do
-    ambient <- fromMaybe "" <$> lookupEnv "PATH"
-    tools <- lookupEnv "HAT_TEST_TOOLS"
-    pure $ maybe ambient (<> (':' : ambient)) tools
-
--- | The hat executable of this build tree, beside the suite's own binary
--- (@<pkg>/t/hat-test/build/hat-test/hat-test@ and @<pkg>/x/hat/build/hat/hat@);
--- the suite's @build-tool-depends@ has cabal build it fresh first.
-devHatBinary :: IO FilePath
-devHatBinary = do
-    self <- getExecutablePath
-    let pkg = iterate takeDirectory self !! 5
-        bin = pkg </> "x" </> "hat" </> "build" </> "hat" </> "hat"
-    present <- doesFileExist bin
-    unless present $ fail ("no hat executable at " <> bin <> "; run the suite through cabal test")
-    pure bin
 
 -- | Run a test against a freshly isolated hat, tearing the server and
 -- its temp dir down afterwards no matter how the test ends. The socket
@@ -177,8 +150,7 @@ teardown h = do
     -- never by the collector mid-test (a finalized master hangs up its
     -- still-attached client).
     ds <- readIORef h.keep
-    forM_ ds $ \d -> cancel d.pump >> hClose d.pty.master
-        `catch` \(_ :: SomeException) -> pure ()
+    forM_ ds closeDriver
     removeDirectoryRecursive h.home
         `catch` \(_ :: SomeException) -> pure ()
 
@@ -305,31 +277,6 @@ writeExecutable path content = do
         ["-c", "cat > " <> path <> " && chmod 755 " <> path] content
     pure ()
 
--- A hat client running inside a test-owned pty. The raw transcript
--- catches out-of-band messages ("[detached]"); the emulator models
--- what a human would see on the screen.
-data Driver = Driver
-    { pty :: Client
-    , transcript :: IORef B8.ByteString
-    , screen :: Emu.Emulator
-    , fed :: TVar PtyFeed
-    , pump :: Async ()  -- ^ see 'pumpPty'
-    }
-
--- | How far a driver's pump has read its pty.
-data PtyFeed
-    = Feeding Int  -- ^ chunks ingested so far
-    | PtyClosed    -- ^ the client side hung up; nothing more will come
-    deriving Eq
-
--- The hat binary driven as a black box: a plain child process wired to a
--- test-owned pty. No controlling-terminal setup or in-process fork — just
--- 'createProcess' onto the pty slave, so the test binary is never forked.
-data Client = Client
-    { master :: Handle           -- our end of the pty
-    , proch  :: P.ProcessHandle   -- the hat client process
-    }
-
 startClient :: Hat -> IO Driver
 startClient h = startClientArgs h []
 
@@ -344,113 +291,18 @@ startClientEnv h extraEnv extra = do
     -- Pane children need terminfo for TERM=tmux-256color on NixOS.
     terminfo <- lookupEnv "TERMINFO_DIRS"
     path <- testPath
-    let size = Size { rows = 24, cols = 80 }
-    (masterFd, slaveFd) <- openPseudoTerminal
-    setWinsize slaveFd size
-    masterH <- fdToHandle masterFd
-    -- hSetBuffering NoBuffering on the master does a hidden tcsetattr
-    -- (GHC's setRaw clears ICANON) on the pty's one shared termios — the
-    -- very state the hat client is about to inherit as its "original".
-    -- Take that side effect before the client spawns and undo it, so the
-    -- client sees (and must hand back) a cooked terminal.
-    cooked <- getTerminalAttributes slaveFd
-    hSetBuffering masterH NoBuffering
-    setTerminalAttributes slaveFd cooked Immediately
-    slaveH <- fdToHandle slaveFd
-    -- A Handle of its own, so the pump's blocked read never holds the lock
-    -- 'typeInto' writes through.
-    readH <- fdToHandle =<< PIO.dup masterFd
-    (_, _, _, ph) <-
-        P.createProcess (P.proc h.bin (["-S", h.sock] <> extra))
-            { P.std_in  = P.UseHandle slaveH
-            , P.std_out = P.UseHandle slaveH
-            , P.std_err = P.UseHandle slaveH
-            , P.close_fds = True
-            , P.new_session = True
-            , P.cwd = Just "/tmp"
-            , P.env = Just $
-                let defaults =
-                        [ ("PATH", path)
-                        , ("TERM", "xterm-256color")
-                        , ("SHELL", "/bin/sh")
-                        , ("HOME", h.home)
-                        , ("PS1", "$ ")
-                        ]
-                        <> harnessEnv h
-                        <> maybe [] (\v -> [("TERMINFO_DIRS", v)]) terminfo
-                in extraEnv
-                   <> [kv | kv@(k, _) <- defaults
-                          , k `notElem` map fst extraEnv]
-            }
-    t <- newIORef ""
-    emu <- Emu.newEmulator size 1000
-    fedV <- newTVarIO (Feeding 0)
-    pumpA <- async (pumpPty readH t emu fedV)
-    link pumpA
-    let d = Driver
-            { pty = Client { master = masterH, proch = ph }
-            , transcript = t
-            , screen = emu
-            , fed = fedV
-            , pump = pumpA
-            }
+    let defaults =
+            [ ("PATH", path)
+            , ("TERM", "xterm-256color")
+            , ("SHELL", "/bin/sh")
+            , ("HOME", h.home)
+            , ("PS1", "$ ")
+            ]
+            <> harnessEnv h
+            <> maybe [] (\v -> [("TERMINFO_DIRS", v)]) terminfo
+    d <- spawnDriver h.bin (["-S", h.sock] <> extra) $
+        extraEnv <> [kv | kv@(k, _) <- defaults, k `notElem` map fst extraEnv]
     d <$ modifyIORef' h.keep (d :)
-
--- | Drain the client's pty for as long as it is open, as a real terminal
--- does, into the transcript and the screen model.
-pumpPty :: Handle -> IORef B8.ByteString -> Emu.Emulator -> TVar PtyFeed -> IO ()
-pumpPty readH t emu fedV = loop `finally` hClose readH
-  where
-    loop = do
-        -- Linux reports EIO at pty EOF, once the client and its slave are gone.
-        r <- try (B.hGetSome readH 65536)
-        case r of
-            Right chunk | not (B8.null chunk) -> do
-                modifyIORef' t (<> chunk)
-                _ <- Emu.feed emu chunk
-                atomically $ modifyTVar' fedV $ \case
-                    Feeding n -> Feeding (n + 1)
-                    PtyClosed -> PtyClosed
-                loop
-            Right _ -> closed
-            Left (_ :: IOException) -> closed
-    closed = atomically (writeTVar fedV PtyClosed)
-
-writePty :: Client -> B8.ByteString -> IO ()
-writePty c bs = B.hPut c.master bs `catch` \(_ :: IOException) -> pure ()
-
--- Block on the real child exit — no polling, no clock.
-waitExit :: Client -> IO ProcessStatus
-waitExit c = Exited <$> P.waitForProcess c.proch
-
-screenText :: Driver -> IO T.Text
-screenText d = do
-    scr <- Emu.snapshot d.screen
-    pure $ T.unlines [Emu.screenRowText scr r | r <- [0 .. 23]]
-
--- Recheck as the pty delivers until the given check passes; fail after 10s.
-awaitWith :: String -> (Driver -> IO Bool) -> Driver -> IO ()
-awaitWith what check d = do
-    r <- timeout 10_000_000 go
-    case r of
-        Just () -> pure ()
-        Nothing -> do
-            scr <- screenText d
-            expectationFailure $
-                "timed out waiting for " <> what
-                <> "\nscreen:\n" <> T.unpack scr
-  where
-    go = do
-        seen <- readTVarIO d.fed
-        ok <- check d
-        unless ok $ case seen of
-            PtyClosed -> do
-                t <- readIORef d.transcript
-                expectationFailure $ "pty closed while waiting for " <> what
-                    <> "\ntranscript: " <> show t
-            Feeding _ -> do
-                atomically $ readTVar d.fed >>= \now -> when (now == seen) retry
-                go
 
 -- | An attached client whose re-exec resolves `hat` on PATH to THIS build,
 -- so a restart's hop is deterministic (and never the system hat).
@@ -461,12 +313,6 @@ startRestartableClient h extraEnv = do
     createDirectoryIfMissing True bindir
     createFileLink h.bin (bindir </> "hat")
     startClientEnv h (("PATH", bindir <> ":" <> ambient) : extraEnv) []
-
--- What a user would see on screen.
-awaitScreen :: Driver -> T.Text -> IO ()
-awaitScreen d needle = awaitWith (show needle) check d
-  where
-    check drv = T.isInfixOf needle <$> screenText drv
 
 -- The command prompt replaces the status line: the bottom row is its bare
 -- ":", which no status line draws alone.
@@ -485,17 +331,6 @@ awaitTrue what check = do
     go = do
         ok <- check
         unless ok (threadDelay 20_000 >> go)
-
-awaitExit :: Driver -> IO ProcessStatus
-awaitExit d = do
-    r <- timeout 10_000_000 $ do
-        atomically $ readTVar d.fed >>= \f -> unless (f == PtyClosed) retry
-        waitExit d.pty
-    maybe (expectationFailure "timed out waiting for exit"
-            >> waitExit d.pty) pure r
-
-typeInto :: Driver -> B8.ByteString -> IO ()
-typeInto d = writePty d.pty
 
 -- Poll a file until its contents satisfy the predicate; fail after ~5s.
 -- pipe-pane's long-lived subprocess flushes on its own schedule and nothing

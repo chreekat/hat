@@ -361,6 +361,7 @@ test-suite hat-test
         Hat.IntegrationSpec
         Hat.LogSpec
         Hat.PathSpec
+        Hat.PtyDriver
         Hat.Rex.ComposeSpec
         Hat.Rex.ConnSpec
         Hat.Rex.ControlSpec
