@@ -1,4 +1,4 @@
--- | A stand-in for a Rex server that replays a recorded scenario. It knows
+-- | A stand-in for a Rex server that replays a scenario as recorded. It knows
 -- no method and keeps no state beyond its place in the recording:
 --
 -- * On the control connection it walks the transcript. A line the server
@@ -39,13 +39,14 @@ import Hat.Base64 (base64Encode)
 import Hat.Rex.Corpus
 import Hat.Rex.Data (Nonce (..))
 
--- | Run with the scenario of a name served on a Unix socket in a private
--- directory, given the socket's path, that directory, and an action
--- listing how the client's messages differed from the recorded ones.
-withReplayServer :: FilePath -> (FilePath -> FilePath -> IO [String] -> IO a) -> IO a
-withReplayServer name body = do
-    recorded <- transcript name
-    streams <- recordedStreams name
+-- | Run with a scenario's control transcript and data connections served
+-- on a Unix socket in a private directory, given the socket's path, that
+-- directory, and an action listing how the client's messages differed
+-- from the recorded ones.
+withReplayServer
+    :: [(Direction, Value)] -> [RecordedStream]
+    -> (FilePath -> FilePath -> IO [String] -> IO a) -> IO a
+withReplayServer recorded streams body = do
     strayed <- newIORef []
     handlers <- newIORef []
     bracket (mkdtemp "/tmp/hat-rex-replay-") removeDirectoryRecursive $ \dir ->
