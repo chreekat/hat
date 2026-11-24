@@ -467,6 +467,34 @@ test-suite hat-test
         unix        ^>= 2.8.7.0,
         websockets  ^>= 0.13.0.0
 
+-- Drives hat attach --rex against a real Rex server; skips unless HAT_REX=1
+-- and HAT_REX_BIN are set. See test-rex-live/RexLive.hs.
+test-suite hat-rex-live
+    import:             defaults, pedantry
+    type:               exitcode-stdio-1.0
+    hs-source-dirs:     test-rex-live, test
+    main-is:            RexLive.hs
+    -- See devHatBinary in Hat.PtyDriver.
+    build-tool-depends: hat:hat
+    other-modules:
+        Hat.PtyDriver
+    ghc-options:        -threaded
+    build-depends:
+        aeson       ^>= 2.2.3.0,
+        async       ^>= 2.2.6,
+        base        ^>= 4.20.2.0,
+        bytestring  ^>= 0.12.2.0,
+        containers  ^>= 0.7,
+        directory   ^>= 1.3.8.5,
+        filepath    ^>= 1.5.4.0,
+        hspec       ^>= 2.11.17,
+        process     ^>= 1.6.26.1,
+        stm         ^>= 2.5.3.1,
+        hat,
+        vector      ^>= 0.13.2.0,
+        text        ^>= 2.1.3,
+        unix        ^>= 2.8.7.0
+
 test-suite hat-upstream
     import:             defaults, pedantry
     type:               exitcode-stdio-1.0
