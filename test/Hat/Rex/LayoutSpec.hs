@@ -1,12 +1,12 @@
 module Hat.Rex.LayoutSpec (spec) where
 
 import Data.List (nub, sort)
-import Data.Text qualified as T
 import Test.Hspec
 import Test.Hspec.QuickCheck (prop)
 import Test.QuickCheck
 
 import Hat.Geometry
+import Hat.Rex.Gen (block, collapses, tree)
 import Hat.Rex.Layout
 import Hat.Rex.View
 import Hat.Server.Layout (Orientation (..))
@@ -14,20 +14,6 @@ import Hat.Server.Layout (Orientation (..))
 -- | A split tree and an area of cells for it.
 data Case = Case Layout Rect
     deriving (Show)
-
--- | A tree of the given number of panes, numbered from @from@.
-tree :: Int -> Int -> Gen Layout
-tree from n
-    | n <= 1 = pure (Pane (block from))
-    | otherwise = do
-        k <- choose (1, n - 1)
-        Split <$> elements [Horizontal, Vertical]
-            <*> choose (-0.2, 1.2)
-            <*> tree from k
-            <*> tree (from + k) (n - k)
-
-block :: Int -> BlockId
-block = BlockId . T.pack . show
 
 -- | The area a tree needs, plus any slack.
 roomy :: Layout -> Gen Rect
@@ -47,12 +33,6 @@ instance Arbitrary Case where
         [ Case t' r | t' <- collapses t ]
             <> [ Case t r { endRow = e } | e <- [r.startRow + minExtent Vertical t .. r.endRow - 1] ]
             <> [ Case t r { endCol = e } | e <- [r.startCol + minExtent Horizontal t .. r.endCol - 1] ]
-      where
-        collapses = \case
-            Pane _ -> []
-            Split d q a b -> [a, b]
-                <> [ Split d q a' b | a' <- collapses a ]
-                <> [ Split d q a b' | b' <- collapses b ]
 
 -- | The smallest rectangle holding every pane of a subtree.
 box :: [(BlockId, Rect)] -> Layout -> Rect

@@ -358,6 +358,7 @@ test-suite hat-test
         Hat.Command.ScriptSpec
         Hat.DebugSpec
         Hat.FuzzyMatchSpec
+        Hat.Gen.Cells
         Hat.GlobSpec
         Hat.InternSpec
         Hat.IntegrationSpec
@@ -371,6 +372,7 @@ test-suite hat-test
         Hat.Rex.ControlSpec
         Hat.Rex.Corpus
         Hat.Rex.DataSpec
+        Hat.Rex.Gen
         Hat.Rex.LayoutSpec
         Hat.Rex.LogSpec
         Hat.Rex.PaneSpec

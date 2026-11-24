@@ -4,10 +4,15 @@ import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Vector qualified as V
+import Data.Char (GeneralCategory (..), generalCategory)
 import Test.Hspec
+import Test.Hspec.QuickCheck (prop)
+import Test.QuickCheck
 
 import Hat.Geometry
+import Hat.Gen.Cells
 import Hat.Rex.Compose
+import Hat.Rex.Gen (genWindow, shrinkWindow)
 import Hat.Rex.View
 import Hat.Server.Render (Frame)
 import Hat.Term.Cell qualified as Cell
@@ -62,8 +67,70 @@ view = View
 size :: Size
 size = Size { rows = 4, cols = 11 }
 
+-- | A window on a terminal of some size, tiny ones among them, with what
+-- its panes show, and the names and titles of its session.
+data Drawn = Drawn Size Window (Map.Map BlockId PaneContent) Text (Map.Map BlockId Text)
+    deriving (Show)
+
+instance Arbitrary Drawn where
+    arbitrary = do
+        win <- genWindow
+        sz <- Size <$> (fromIntegral <$> frequency [(1, choose (1, 4 :: Int)), (3, choose (5, 30))])
+            <*> (fromIntegral <$> frequency [(1, choose (1, 4 :: Int)), (3, choose (5, 60))])
+        let everyone = [ b.blockId | l <- win.layers, b <- l.blocks ]
+        contents <- mapM (\bid -> (,) bid <$> oneof
+            [ Notice <$> genOutsideText
+            , do
+                cells <- genGrid
+                cursor <- oneof [pure Nothing, Just <$> (Pos <$> choose (0, 12) <*> choose (0, 30))]
+                footer <- oneof [pure Nothing, Just <$> genOutsideText]
+                pure (Terminal TerminalContent { cells, cursor, footer }) ]) everyone
+        shownOnes <- sublistOf contents
+        Drawn sz win (Map.fromList shownOnes) <$> genOutsideText
+            <*> (Map.fromList <$> mapM (\bid -> (,) bid <$> genOutsideText) everyone)
+    shrink (Drawn sz win contents name titles) =
+        [ Drawn sz w contents name titles | w <- shrinkWindow win ]
+            <> [ Drawn sz win (Map.delete k contents) name titles | k <- Map.keys contents ]
+            <> [ Drawn sz win (Map.insert k c' contents) name titles
+               | (k, c) <- Map.toList contents, c' <- lesser c ]
+            <> [ Drawn sz win contents name' titles | name' <- shrinkText name ]
+            <> [ Drawn sz win contents name Map.empty | not (Map.null titles) ]
+      where
+        lesser = \case
+            Notice t -> Notice <$> shrinkText t
+            Terminal c -> [ Terminal c { cells = g } | g <- shrinkGrid c.cells ]
+                <> [ Terminal c { footer = Nothing } | Just _ <- [c.footer] ]
+
+-- | What is wrong with a row as a terminal would be sent it.
+faults :: V.Vector Cell.Cell -> [String]
+faults row = concat
+    [ [ "a wide character with no second cell at " <> show i
+      | Cell.Glyph _ _ Cell.Wide <- [cell.content]
+      , fmap (.content) (row V.!? (i + 1)) /= Just Cell.Continuation ]
+        <> [ "a second cell with no wide character at " <> show i
+           | Cell.Continuation <- [cell.content]
+           , not (i > 0 && isWide (row V.! (i - 1))) ]
+        <> [ "the control character " <> show c <> " at " <> show i
+           | Cell.Glyph ch marks _ <- [cell.content], c <- ch : marks, generalCategory c == Control ]
+    | (i, cell) <- zip [0 :: Int ..] (V.toList row) ]
+  where
+    isWide cell = case cell.content of
+        Cell.Glyph _ _ Cell.Wide -> True
+        _ -> False
+
 spec :: Spec
 spec = describe "Rex frame" $ do
+    prop "is of the terminal's size, every wide character whole, no cell a control character" $
+        \(Drawn sz win contents name titles) ->
+            let named = Window
+                    { windowId = win.windowId, label = name, focusedBlock = win.focusedBlock
+                    , zoomedBlock = win.zoomedBlock, layers = win.layers }
+                session = View
+                    { revision = 1, label = name, activeWindow = Just win.windowId, windows = [named] }
+                frame = fst (rexFrame sz (statusRows (fromIntegral sz.cols) session titles) win contents)
+            in map V.length (V.toList frame) === replicate (fromIntegral sz.rows) (fromIntegral sz.cols)
+                .&&. concatMap faults (V.toList frame) === []
+
     let panes = Map.fromList
             [ (BlockId "a", content ["left", "pane"] Nothing)
             , (BlockId "b", content ["right-and-more", "", "", "below"] (Just Pos { row = 1, col = 2 })) ]

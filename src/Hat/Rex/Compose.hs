@@ -128,7 +128,7 @@ rexFrame sz status win contents = (frame, cursor)
         [ PaneLayer { pane = pid, rect = r, cells = placed r c, gens = Nothing }
         | (pid, (bid, r)) <- numbered, Just c <- [Map.lookup bid contents] ]
     (panes, _) = composeRows area chrome layers V.empty V.empty
-    frame = panes <> V.fromList
+    frame = V.map whole $ panes <> V.fromList
         [ V.generate (fromIntegral sz.cols) (\i -> fromMaybe blankCell (row V.!? i))
         | row <- shownStatus ]
     cursor = do
@@ -141,27 +141,33 @@ rexFrame sz status win contents = (frame, cursor)
             Just (ScenePane p) | p == pid, pos.row < r.endRow, pos.col < r.endCol -> Just pos
             _ -> Nothing
 
--- | A pane's cells for its place, no wider than it: a wide character the
--- place cuts in two is blank. A terminal's footer, when it has one, is
--- over the place's last row; a notice is wrapped to the place's width.
+-- | A row with every wide character whole: the half of one that an edge,
+-- a border or a pane in front has parted from its other half is blank.
+whole :: V.Vector Cell -> V.Vector Cell
+whole row = V.imap mend row
+  where
+    wide i = case (.content) <$> row V.!? i of
+        Just (Cell.Glyph _ _ Cell.Wide) -> True
+        _ -> False
+    continues i = ((.content) <$> row V.!? i) == Just Cell.Continuation
+    mend i cell
+        | wide i && not (continues (i + 1)) = blankCell
+        | continues i && not (wide (i - 1)) = blankCell
+        | otherwise = cell
+
+-- | A pane's cells for its place: a terminal's footer, when it has one,
+-- over the place's last row; a notice wrapped to the place's width.
 placed :: Rect -> PaneContent -> V.Vector (V.Vector Cell)
 placed r = \case
     Notice t -> V.fromList (map V.fromList (wrapped (textCells Cell.defaultStyle t)))
-    Terminal c ->
-        let body = V.map fitted c.cells
-        in case c.footer of
-            Nothing -> body
-            Just t -> V.snoc
-                (V.generate (height - 1) (\i -> fromMaybe V.empty (body V.!? i)))
-                (V.fromList (concat (fitting (textCells Cell.defaultStyle { Cell.reverse = True } t))))
+    Terminal c -> case c.footer of
+        Nothing -> c.cells
+        Just t -> V.snoc
+            (V.generate (height - 1) (\i -> fromMaybe V.empty (c.cells V.!? i)))
+            (V.fromList (concat (fitting (textCells Cell.defaultStyle { Cell.reverse = True } t))))
   where
     height = r.endRow - r.startRow
     width = r.endCol - r.startCol
-    fitted row
-        | V.length row > width, width > 0
-        , Cell.Glyph _ _ Cell.Wide <- (row V.! (width - 1)).content =
-            V.snoc (V.take (width - 1) row) blankCell
-        | otherwise = V.take width row
     -- The characters that fit on one row.
     fitting = go 0
       where
