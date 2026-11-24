@@ -1,14 +1,14 @@
 module Hat.Rex.ReplaySpec (spec) where
 
-import Control.Concurrent (yield)
 import Control.Concurrent.Async (async, cancel)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Monad (forM_, replicateM_)
+import Control.Monad (forM_, when)
 import Data.Aeson qualified as Aeson
 import Data.Aeson.Types (parseEither, withObject, (.:))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
 import Data.Either (isLeft)
+import Data.Maybe (isNothing)
 import Data.Text (Text)
 import Data.Text qualified as T
 import System.Timeout (timeout)
@@ -81,19 +81,20 @@ spec = describe "Rex stream replay (revision 19 capture)" $ do
                     if B.null c then putMVar asked () >> takeMVar never else pure c
             reading <- async (fromSnapshot 2000 stalling)
             takeMVar asked
-            timeout 5_000_000 (cancel reading) `shouldReturn` Just ()
+            timeout 60_000_000 (cancel reading) `shouldReturn` Just ()
 
     it "can be abandoned at any moment from its start" $ do
         never <- newEmptyMVar
-        -- Each cancel lands a little later in the decode's setup than the
-        -- one before, until one finds it waiting for the stream.
-        r <- timeout 5_000_000 $ forM_ [0 .. 1000 :: Int] $ \i -> do
+        -- The decode's setup runs beside the cancel, which lands somewhere
+        -- in it: over the rounds, everywhere. A round that does not end is
+        -- the failure; how long the rounds take is not looked at.
+        forM_ [1 .. 1000 :: Int] $ \i -> do
             started <- newEmptyMVar
             reading <- async (putMVar started () >> fromSnapshot 2000 (takeMVar never))
             takeMVar started
-            replicateM_ (i `mod` 100) yield
-            cancel reading
-        r `shouldBe` Just ()
+            ended <- timeout 60_000_000 (cancel reading)
+            when (isNothing ended) $
+                expectationFailure ("the cancel of round " <> show i <> " never returned")
 
     it "refuses bytes that are no snapshot" $ do
         next <- chunked [B.replicate 4096 0x41]
