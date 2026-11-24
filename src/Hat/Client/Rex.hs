@@ -323,6 +323,8 @@ showSession server dialect control session0 effects0 early = do
                     (atomically (writeTQueue inbox (WantsTicket bid))) bid
                 atomically (modifyTVar' panes (Map.insert bid pane))
                 ask (dataConnect sid bid) (AwaitTicket bid)
+            -- Waits for the pane's connection to be closed: the server
+            -- gives a client one stream of a block at a time.
             CloseStream bid -> do
                 gone <- atomically (stateTVar panes (\m -> (Map.lookup bid m, Map.delete bid m)))
                 forM_ gone (cancel . (.thread))
