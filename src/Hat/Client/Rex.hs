@@ -360,6 +360,7 @@ showSession server dialect control session0 effects0 early = do
             ServerSaid _ -> follow s
         advance = \case
             SessionOver -> pure SessionEnded
+            SessionBroken why -> pure (refuse why)
             Step s effects -> do
                 atomically (writeTVar shown s >> touch)
                 mapM_ perform effects

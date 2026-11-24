@@ -23,10 +23,11 @@ module Hat.Rex.Session
     , streamEnd
     ) where
 
-import Data.List (find, (\\))
+import Data.List (find, nub, (\\))
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (listToMaybe)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 
@@ -88,6 +89,7 @@ data Effect
 data Step
     = Step Session [Effect]  -- ^ what to do, in order
     | SessionOver            -- ^ nothing is left to show
+    | SessionBroken Text     -- ^ the server's account of it cannot be followed; why
     deriving (Eq, Show)
 
 -- | Start following a session from the view its attach gave, with the
@@ -96,7 +98,7 @@ data Step
 attached :: SessionId -> Int -> View -> Either Text (Session, [Effect])
 attached sid at view = case (view.activeWindow, activeWindowOf view) of
     (Nothing, _) -> Left "the session has no windows"
-    (Just _, Nothing) -> Left "the session's active window is not in its view"
+    (Just _, Nothing) -> Left missingWindow
     (Just _, Just _) -> Right (streams Session
         { sessionId = sid, view, titles = Map.empty
         , covered = at, heard = view.revision, droppedAt = 0
@@ -118,24 +120,31 @@ applyEvent at event s = case event of
 
 -- | Take the view a fetch gave, with the place among the connection's
 -- events its response named. A view older than the one held is not taken.
--- A session left with no window to show is over.
+-- A session left with no window is over; one whose active window is not
+-- among its windows cannot be followed. The title of a block that has
+-- left the view is forgotten.
 applyView :: Int -> View -> Session -> Step
-applyView at view s = case activeWindowOf held.view of
-    Nothing -> SessionOver
-    Just _ ->
+applyView at view s = case (held.view.activeWindow, activeWindowOf held.view) of
+    (Nothing, _) -> SessionOver
+    (Just _, Nothing) -> SessionBroken missingWindow
+    (Just _, Just _) ->
         let (s', changes) = streams held
         in case refetch s' of
             Step s'' again -> Step s'' (changes <> again)
-            SessionOver -> SessionOver
+            other -> other
   where
     newer = view.revision >= s.view.revision
     held = s
         { view = if newer then view else s.view
-        , titles = if newer then Map.restrictKeys s.titles (blocksOf view) else s.titles
+        , titles = if newer
+            then Map.withoutKeys s.titles (blocksOf s.view `Set.difference` blocksOf view)
+            else s.titles
         , covered = max s.covered at
         , fetch = Settled }
-    blocksOf v = Map.keysSet $ Map.fromList
-        [ (b.blockId, ()) | w <- v.windows, l <- w.layers, b <- l.blocks ]
+    blocksOf v = Set.fromList [ b.blockId | w <- v.windows, l <- w.layers, b <- l.blocks ]
+
+missingWindow :: Text
+missingWindow = "the session's active window is not in its view"
 
 -- | Ask for the view when events have told of more than it holds and it
 -- is not already being asked for.
@@ -152,7 +161,7 @@ streams s =
     ( s { mirrored = wanted }
     , map CloseStream (s.mirrored \\ wanted) <> map OpenStream (wanted \\ s.mirrored) )
   where
-    wanted =
+    wanted = nub
         [ b.blockId
         | Just w <- [activeWindowOf s.view], b <- shownBlocks w
         , b.creatorName == Just terminalCreator ]

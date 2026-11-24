@@ -72,7 +72,7 @@ followed msgs = go Nothing [] [] [ m | (ServerToClient, v) <- msgs, Right m <- [
       where
         step next rest = case next of
             Step s' effects -> go (Just s') held (acc <> asked effects) rest
-            SessionOver -> Right (s, acc)
+            _ -> Right (s, acc)
 
 -- | Mirror a recorded stream to its end: the terminal, the pane's news,
 -- and the pieces that followed the snapshot.

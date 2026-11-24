@@ -49,12 +49,12 @@ changed = SessionEvent sid . ViewChanged
 effects :: Step -> [Effect]
 effects = \case
     Step _ es -> es
-    SessionOver -> error "the session is over"
+    other -> error (show other)
 
 next :: Step -> Session
 next = \case
     Step s _ -> s
-    SessionOver -> error "the session is over"
+    other -> error (show other)
 
 spec :: Spec
 spec = do
@@ -146,6 +146,16 @@ spec = do
             fetched (atRevision 4 start) { activeWindow = Nothing, windows = [] }
                 `shouldBe` SessionOver
 
+        it "cannot be followed when its active window is not among its windows" $
+            fetched (viewAt 4 "w9" [window "w1" [terminal "a"]])
+                `shouldBe` SessionBroken "the session's active window is not in its view"
+
+        it "opens one stream for a block two shown layers place" $
+            effects (fetched (viewAt 4 "w1"
+                    [ let w = window "w1" [terminal "a", terminal "b", terminal "c"]
+                      in w { layers = w.layers <> w.layers } ]))
+                `shouldBe` [OpenStream (BlockId "c")]
+
     describe "a dropped event" $ do
         let dropped = EventDropped . Just
 
@@ -168,6 +178,12 @@ spec = do
 
         it "is kept as the last one told of" $
             paneTitles titled `shouldBe` Map.fromList [(BlockId "a", "vi")]
+
+        it "is kept when it came before the view that first holds its block" $ do
+            let early = next (applyEvent 11 (SessionEvent sid (TitleChanged (BlockId "c") "top")) (follow start))
+                s1 = next (applyEvent 12 (changed 4) early)
+                with = viewAt 4 "w1" [window "w1" [terminal "a", terminal "b", terminal "c"]]
+            paneTitles (next (applyView 12 with s1)) `shouldBe` Map.fromList [(BlockId "c", "top")]
 
         it "is forgotten once its block has left the session" $ do
             let s1 = next (applyEvent 12 (changed 4) titled)
