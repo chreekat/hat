@@ -3,7 +3,10 @@ module Hat.Rex.SessionSpec (spec) where
 import Data.Either (isLeft)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
+import Data.Set qualified as Set
 import Test.Hspec
+import Test.Hspec.QuickCheck (prop)
+import Test.QuickCheck hiding (label)
 
 import Hat.Rex.Control
 import Hat.Rex.Session
@@ -55,9 +58,72 @@ next = \case
     Step s _ -> s
     other -> error (show other)
 
+-- | Something a server tells a client of the session, in the order told.
+data Told
+    = Changed [Text]   -- ^ the window's panes are now these
+    | Titled Text Text -- ^ a block's terminal has this title
+    | Lost             -- ^ an event about the session was too large to send
+    deriving (Show)
+
+-- | What a server tells, and for each time the client fetches the view,
+-- in turn: how many more of the server's events reach the client before
+-- the answer does, and how many of those the answer already takes into
+-- account. An answer never comes before an event it takes into account,
+-- as on the one connection both travel.
+data Play = Play [Told] [(Int, Int)]
+    deriving (Show)
+
+instance Arbitrary Play where
+    arbitrary = Play
+        <$> listOf (frequency
+            [ (4, Changed <$> (take <$> choose (1, 4) <*> shuffle ["a", "b", "c", "d"]))
+            , (2, Titled <$> elements ["a", "b", "c", "d"] <*> elements ["sh", "vi", "top"])
+            , (1, pure Lost) ])
+        <*> listOf ((,) <$> choose (0, 4) <*> choose (0, 4))
+    shrink (Play told lags) =
+        [ Play t lags | t <- shrinkList (const []) told ]
+            <> [ Play told l | l <- shrinkList (\(a, b) -> [ (a', b') | (a', b') <- shrink (a, b), a' >= 0, b' >= 0 ]) lags ]
+
+-- | Follow a play from 'start': the session at its end, with the view
+-- and the titles of the view's blocks the server ends on.
+played :: Play -> (Session, View, Map.Map BlockId Text)
+played (Play told lags) = (go 0 Nothing lags (follow start), viewAfter n, titlesAtEnd)
+  where
+    n = length told
+    -- The server's view once it has told the first so many things.
+    viewAfter j = case [ bs | Changed bs <- take j told ] of
+        [] -> start
+        changes -> viewAt (3 + length changes) "w1" [window "w1" (map terminal (last changes))]
+    titlesAtEnd = Map.restrictKeys
+        (Map.fromList [ (BlockId b, t) | Titled b t <- told ])
+        (Set.fromList [ b.blockId | w <- (viewAfter n).windows, l <- w.layers, b <- l.blocks ])
+    eventAt j = case told !! (j - 1) of
+        Changed _ -> changed (viewAfter j).revision
+        Titled b t -> SessionEvent sid (TitleChanged (BlockId b) t)
+        Lost -> EventDropped (Just sid)
+    -- At the j-th of the server's events, with the answer under way (when
+    -- it comes, and what it takes into account) and the lags still unused.
+    go j answer ls s
+        | Just (due, asOf) <- answer, due <= j || j >= n =
+            fetching j ls (applyView (10 + asOf) (viewAfter asOf) s)
+        | j >= n = s
+        | otherwise = case answer of
+            Just _ -> go (j + 1) answer ls (next (applyEvent (10 + j + 1) (eventAt (j + 1)) s))
+            Nothing -> fetching (j + 1) ls (applyEvent (10 + j + 1) (eventAt (j + 1)) s)
+    -- Take a step made with no answer under way: a fetch it calls for is
+    -- answered after the next lag.
+    fetching j ls stepped
+        | FetchView `elem` effects stepped =
+            let (later, known) = case ls of
+                    l : _ -> l
+                    [] -> (0, 0)
+                due = min n (j + later)
+            in go j (Just (due, min due (j + known))) (drop 1 ls) (next stepped)
+        | otherwise = go j Nothing ls (next stepped)
+
 spec :: Spec
 spec = do
-    let entry n label = SessionEntry { sessionId = SessionId n, label }
+    let entry n name = SessionEntry { sessionId = SessionId n, label = name }
         sessions = [entry "session:1" "main", entry "session:2" "work", entry "session:3" "work"]
 
     describe "choosing a session" $ do
@@ -202,10 +268,15 @@ spec = do
                 with = viewAt 4 "w1" [window "w1" [terminal "a", terminal "b", terminal "c"]]
             paneTitles (next (applyView 12 with s1)) `shouldBe` Map.fromList [(BlockId "c", "top")]
 
-        it "is forgotten once its block has left the session" $ do
+        it "is not among the titles once its block has left the view" $ do
             let s1 = next (applyEvent 12 (changed 4) titled)
             paneTitles (next (applyView 12 (viewAt 4 "w1" [window "w1" [terminal "b"]]) s1))
                 `shouldBe` Map.empty
+
+    describe "however the server's answers fall among its events" $
+        prop "the view and titles held at the end are the server's last" $ \told -> do
+            let (s, lastView, lastTitles) = played told
+            heldView s === lastView .&&. paneTitles s === lastTitles
 
     describe "the end of a session" $ do
         it "comes with its destruction, not another session's" $ do

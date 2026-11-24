@@ -48,6 +48,10 @@ data Session = Session
     { sessionId :: SessionId
     , view :: View
     , titles :: Map BlockId Text
+        -- ^ the last title each terminal has told of, whether or not the
+        -- view holds its block: a title can come before the view that
+        -- first holds the block, and a block can leave the view and
+        -- come back
     , covered :: Int
         -- ^ the place among the connection's events up to which the view
         -- takes them into account
@@ -125,8 +129,7 @@ applyEvent at event s = case event of
 -- | Take the view a fetch gave, with the place among the connection's
 -- events its response named. A view older than the one held is not taken.
 -- A session left with no window is over; one whose active window is not
--- among its windows cannot be followed. The title of a block that has
--- left the view is forgotten.
+-- among its windows cannot be followed.
 applyView :: Int -> View -> Session -> Step
 applyView at view s = case (held.view.activeWindow, activeWindowOf held.view) of
     (Nothing, _) -> SessionOver
@@ -140,9 +143,6 @@ applyView at view s = case (held.view.activeWindow, activeWindowOf held.view) of
     newer = view.revision >= s.view.revision
     held = s
         { view = if newer then view else s.view
-        , titles = if newer
-            then Map.withoutKeys s.titles (viewBlocks s.view `Set.difference` viewBlocks view)
-            else s.titles
         , covered = max s.covered at
         , fetch = Settled }
 
