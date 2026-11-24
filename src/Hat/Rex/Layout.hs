@@ -39,7 +39,7 @@ windowLayout sz win = case win.zoomedBlock of
         , floating = [], twoPane = Nothing }
     _ -> WindowLayout
         { tiled = concat [ splitRects whole t | (Tiled, t) <- layouts ]
-        , floating = concat [ splitRects (inside b) t | (Floating b, t) <- layouts ]
+        , floating = concat [ splitRects r t | (Floating b, t) <- layouts, Just r <- [inside b] ]
         , twoPane = case [ t | (Tiled, t) <- layouts ] of
             [Split dir _ (Pane _) (Pane _)] -> Just $ case dir of
                 Horizontal -> LeftRight
@@ -52,15 +52,18 @@ windowLayout sz win = case win.zoomedBlock of
     whole = Rect { startRow = 0, endRow = rows, startCol = 0, endCol = cols }
     layouts = [ (l.placement, t) | l <- shownLayers win, Just t <- [l.layout] ]
     -- A floating layer's cells within its border: at least one, and the
-    -- border within the window.
-    inside b =
-        let (c0, c1) = span1 cols b.x b.w
-            (r0, r1) = span1 rows b.y b.h
-        in Rect { startRow = r0, endRow = r1, startCol = c0, endCol = c1 }
-    span1 n at len =
-        let lo = max 1 (min (n - 2) (cell n at + 1))
-            hi = max (lo + 1) (min (n - 1) (cell n (at + len) - 1))
-        in (lo, hi)
+    -- border within the window. An area with no room for a cell between
+    -- two border cells holds no floating layer.
+    inside b = do
+        (c0, c1) <- span1 cols b.x b.w
+        (r0, r1) <- span1 rows b.y b.h
+        Just Rect { startRow = r0, endRow = r1, startCol = c0, endCol = c1 }
+    span1 n at len
+        | n < 3 = Nothing
+        | otherwise =
+            let lo = max 1 (min (n - 2) (cell n at + 1))
+                hi = max (lo + 1) (min (n - 1) (cell n (at + len) - 1))
+            in Just (lo, hi)
     cell n f = round (f * fromIntegral n) :: Int
 
 -- | The panes of a layout in a rectangle of cells, in layout order. A

@@ -8,7 +8,7 @@ import Test.Hspec
 import Hat.Client.Rex
 import Hat.Client.RexArgs
 import Hat.Geometry (Pos (..))
-import Hat.Rex.Compose (PaneContent (..), noticeContent)
+import Hat.Rex.Compose (PaneContent (..), TerminalContent (..))
 import Hat.Rex.Stream (Theme (..))
 import Hat.Rex.View (Block (..), BlockId (..), terminalCreator)
 import Hat.Term.Cell qualified as Cell
@@ -68,10 +68,16 @@ spec = do
             cell fg bg = Cell.glyphCell 'x' Cell.defaultStyle { Cell.fg = fg, Cell.bg = bg }
             cells = V.fromList [V.fromList [cell Cell.DefaultColor Cell.DefaultColor, cell (Cell.Indexed 1) (Cell.Indexed 4)]]
             at = Just Pos { row = 0, col = 1 }
+            cellsOf = \case
+                Just (Terminal c) -> Just c.cells
+                _ -> Nothing
+            footerOf shown = case paneContent terminal shown of
+                Just (Terminal c) -> c.footer
+                _ -> Nothing
 
         it "is its terminal's screen and cursor" $
             paneContent terminal (PaneScreen cells at Nothing Running)
-                `shouldBe` Just PaneContent { cells, cursor = at, footer = Nothing }
+                `shouldBe` Just (Terminal TerminalContent { cells, cursor = at, footer = Nothing })
 
         it "is nothing before the terminal's snapshot has come" $
             paneContent terminal PaneOpening `shouldBe` Nothing
@@ -80,26 +86,24 @@ spec = do
             let theme = Theme
                     { foreground = Cell.RGB 1 2 3, background = Cell.DefaultColor
                     , palette = Map.fromList [(1, Cell.RGB 9 9 9)] }
-            fmap (.cells) (paneContent terminal (PaneScreen cells Nothing (Just theme) Running))
+            cellsOf (paneContent terminal (PaneScreen cells Nothing (Just theme) Running))
                 `shouldBe` Just (V.fromList [V.fromList
                     [ cell (Cell.RGB 1 2 3) Cell.DefaultColor
                     , cell (Cell.RGB 9 9 9) (Cell.Indexed 4) ]])
 
         it "says, as tmux does of a dead pane, that the terminal's program is gone" $ do
-            fmap (.footer) (paneContent terminal (PaneScreen cells at Nothing (Gone (Just 3))))
-                `shouldBe` Just (Just "Pane is dead (status 3)")
-            fmap (.footer) (paneContent terminal (PaneScreen cells at Nothing (Gone Nothing)))
-                `shouldBe` Just (Just "Pane is dead")
+            footerOf (PaneScreen cells at Nothing (Gone (Just 3))) `shouldBe` Just "Pane is dead (status 3)"
+            footerOf (PaneScreen cells at Nothing (Gone Nothing)) `shouldBe` Just "Pane is dead"
 
         it "says why a terminal cannot be mirrored" $
             paneContent terminal (PaneFailed "the pane's stream is not available")
-                `shouldBe` Just (noticeContent "the pane's stream is not available")
+                `shouldBe` Just (Notice "the pane's stream is not available")
 
         it "says of a block that is no terminal what made it" $ do
             paneContent terminal { creatorName = Just "com.superlogical.tunnel" } PaneOpening
-                `shouldBe` Just (noticeContent "not a terminal: com.superlogical.tunnel")
+                `shouldBe` Just (Notice "not a terminal: com.superlogical.tunnel")
             paneContent terminal { creatorName = Nothing } PaneOpening
-                `shouldBe` Just (noticeContent "not a terminal: a block with no creator named")
+                `shouldBe` Just (Notice "not a terminal: a block with no creator named")
 
     describe "detach keys" $ do
         it "detaches on C-b d, in one read or two" $ do

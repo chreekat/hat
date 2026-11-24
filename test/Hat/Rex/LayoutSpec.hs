@@ -147,6 +147,12 @@ spec = describe "Rex layout" $ do
                 , layer (Floating Bounds { x = 0.1, y = 0.25, w = 0.5, h = 0.5 }) (Pane (block 1)) ])).floating
                 `shouldBe` [(block 1, rect 7 17 9 47)]
 
+        it "has no floating pane where a border leaves no cell for one" $
+            (windowLayout Size { rows = 2, cols = 80 } (window
+                [ layer Tiled (Pane (block 0))
+                , layer (Floating Bounds { x = 0.1, y = 0.25, w = 0.5, h = 0.5 }) (Pane (block 1)) ])).floating
+                `shouldBe` []
+
         it "leaves out a minimized layer" $
             (windowLayout size (window
                 [ layer Tiled (Pane (block 0))

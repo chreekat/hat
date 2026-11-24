@@ -7,6 +7,7 @@
 module Hat.Client.Rex
     ( runRexAttach
     , localTerm
+    , platform
     , DetachKeys (..)
     , detachKeys
     , PaneShown (..)
@@ -71,8 +72,10 @@ import Hat.Transport.Wire (DrawOp (..))
 -- | An attach that ends before or after it began, or goes on.
 type Attempt a = IO (Either ExitReason a)
 
+-- | End an attach with words for the user, some of which may be the
+-- server's.
 refuse :: Text -> ExitReason
-refuse = Rejected . TE.encodeUtf8
+refuse = Rejected . TE.encodeUtf8 . printable
 
 -- | Go on with an attempt's result, or end with why there is none.
 andThen :: Attempt a -> (a -> IO ExitReason) -> IO ExitReason
@@ -220,12 +223,14 @@ attachSession control wanted = do
                     pure (Right (followed, effects, events))
         WelcomeMessage w -> pure (Left (refuse (either id (const "") (checkWelcome w))))
         _ -> pure (Left (refuse "the Rex server did not start with a welcome"))
-  where
-    platform = case os of
-        "linux" -> "linux"
-        "darwin" -> "macos"
-        "freebsd" -> "freebsd"
-        _ -> "other" :: Text
+
+-- | This system by the protocol's name for it.
+platform :: Text
+platform = case os of
+    "linux" -> "linux"
+    "darwin" -> "macos"
+    "freebsd" -> "freebsd"
+    _ -> "other"
 
 -- | The requests the attach itself makes: @session.list@ and
 -- @session.attach@.
@@ -255,12 +260,12 @@ data Program
 -- pane. 'Nothing' for a terminal with nothing to draw yet.
 paneContent :: Block -> PaneShown -> Maybe PaneContent
 paneContent block shown
-    | block.creatorName /= Just terminalCreator = Just . noticeContent $
+    | block.creatorName /= Just terminalCreator = Just . Notice $
         "not a terminal: " <> maybe "a block with no creator named" id block.creatorName
     | otherwise = case shown of
         PaneOpening -> Nothing
-        PaneFailed why -> Just (noticeContent why)
-        PaneScreen cells cursor theme program -> Just PaneContent
+        PaneFailed why -> Just (Notice why)
+        PaneScreen cells cursor theme program -> Just $ Terminal TerminalContent
             { cells = maybe id painted theme cells
             , cursor
             , footer = case program of
