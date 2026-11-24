@@ -70,7 +70,7 @@ spec = do
             at = Just Pos { row = 0, col = 1 }
 
         it "is its terminal's screen and cursor" $
-            paneContent terminal (PaneScreen cells at Nothing Nothing)
+            paneContent terminal (PaneScreen cells at Nothing Running)
                 `shouldBe` Just PaneContent { cells, cursor = at, footer = Nothing }
 
         it "is nothing before the terminal's snapshot has come" $
@@ -80,15 +80,15 @@ spec = do
             let theme = Theme
                     { foreground = Cell.RGB 1 2 3, background = Cell.DefaultColor
                     , palette = Map.fromList [(1, Cell.RGB 9 9 9)] }
-            fmap (.cells) (paneContent terminal (PaneScreen cells Nothing (Just theme) Nothing))
+            fmap (.cells) (paneContent terminal (PaneScreen cells Nothing (Just theme) Running))
                 `shouldBe` Just (V.fromList [V.fromList
                     [ cell (Cell.RGB 1 2 3) Cell.DefaultColor
                     , cell (Cell.RGB 9 9 9) (Cell.Indexed 4) ]])
 
         it "says, as tmux does of a dead pane, that the terminal's program is gone" $ do
-            fmap (.footer) (paneContent terminal (PaneScreen cells at Nothing (Just (Just 3))))
+            fmap (.footer) (paneContent terminal (PaneScreen cells at Nothing (Gone (Just 3))))
                 `shouldBe` Just (Just "Pane is dead (status 3)")
-            fmap (.footer) (paneContent terminal (PaneScreen cells at Nothing (Just Nothing)))
+            fmap (.footer) (paneContent terminal (PaneScreen cells at Nothing (Gone Nothing)))
                 `shouldBe` Just (Just "Pane is dead")
 
         it "says why a terminal cannot be mirrored" $

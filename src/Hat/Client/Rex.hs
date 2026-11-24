@@ -10,6 +10,7 @@ module Hat.Client.Rex
     , DetachKeys (..)
     , detachKeys
     , PaneShown (..)
+    , Program (..)
     , paneContent
     ) where
 
@@ -238,10 +239,14 @@ data PaneShown
         (V.Vector (V.Vector Cell))  -- ^ its screen
         (Maybe Pos)                 -- ^ its cursor, where it shows
         (Maybe Theme)               -- ^ the default colours its stream last set
-        (Maybe (Maybe Int))
-            -- ^ set once its program is gone, with the exit code where it
-            -- left one
+        Program
     | PaneFailed Text  -- ^ why it cannot be shown, for the user
+    deriving (Eq, Show)
+
+-- | The program in a terminal.
+data Program
+    = Running
+    | Gone (Maybe Int)  -- ^ with its exit code, where it left one
     deriving (Eq, Show)
 
 -- | What a pane of a window draws: a block that is no terminal says so in
@@ -255,20 +260,20 @@ paneContent block shown
     | otherwise = case shown of
         PaneOpening -> Nothing
         PaneFailed why -> Just (noticeContent why)
-        PaneScreen cells cursor theme exited -> Just PaneContent
+        PaneScreen cells cursor theme program -> Just PaneContent
             { cells = maybe id painted theme cells
             , cursor
-            , footer = dead <$> exited }
+            , footer = case program of
+                Running -> Nothing
+                Gone (Just code) -> Just ("Pane is dead (status " <> T.pack (show code) <> ")")
+                Gone Nothing -> Just "Pane is dead" }
   where
     painted th = paintPalette th.palette . paintDefaults (th.foreground, th.background)
-    dead = \case
-        Just code -> "Pane is dead (status " <> T.pack (show code) <> ")"
-        Nothing -> "Pane is dead"
 
 -- | A pane's terminal as its stream has left it.
 data PaneLive
     = Opening
-    | Live Emulator (Maybe Theme) (Maybe (Maybe Int))
+    | Live Emulator (Maybe Theme) Program
         -- ^ as 'PaneScreen' has them
     | Failed Text
 
@@ -425,10 +430,10 @@ paneShown :: MirroredPane -> IO PaneShown
 paneShown pane = readTVarIO pane.live >>= \case
     Opening -> pure PaneOpening
     Failed why -> pure (PaneFailed why)
-    Live emu theme exited -> do
+    Live emu theme program -> do
         scr <- Emu.snapshot emu
         pure (PaneScreen scr.cells
-            (if scr.cursorVisible then Just scr.cursor else Nothing) theme exited)
+            (if scr.cursorVisible then Just scr.cursor else Nothing) theme program)
 
 -- | How a pane's stream left off.
 data StreamFate
@@ -496,7 +501,7 @@ mirrorStream server touch bid live n t =
                             other -> pure (streamFate other)
                     Emu.fromSnapshot historyLimit chunk >>= \case
                         Right (emu, leftover) -> do
-                            atomically (writeTVar live (Live emu Nothing Nothing))
+                            atomically (writeTVar live (Live emu Nothing Running))
                             follow emu noCarry leftover
                         Left e -> readIORef end >>= \ended' -> pure $ case streamFate <$> ended' of
                             Nothing -> Left e
@@ -511,8 +516,8 @@ mirrorStream server touch bid live n t =
     -- tmux's default @history-limit@.
     historyLimit = 2000
     told l news = case (l, news) of
-        (Live emu _ exited, NewTheme theme) -> Live emu (Just theme) exited
-        (Live emu theme _, ProgramExited code) -> Live emu theme (Just code)
+        (Live emu _ program, NewTheme theme) -> Live emu (Just theme) program
+        (Live emu theme _, ProgramExited code) -> Live emu theme (Gone code)
         _ -> l
 
 -- | What the end of a pane's data connection means for the pane.
