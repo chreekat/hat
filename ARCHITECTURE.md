@@ -170,14 +170,25 @@ owner gave it and is clipped or padded to its place.
   compositor and status formats the hat server draws its own windows
   with, under hat's default options: Rex mode reads no hat or tmux
   configuration.
-- `Hat.Client.Rex` is the shell around them. One thread follows the
-  session and makes every request, so the order of an attach's requests
-  depends on the server's messages alone, which is what lets a recorded
-  attach be replayed. Each shown pane has a thread of its own holding its
-  data connection and its libghostty terminal, born from the server's
-  snapshot (`Emulator.fromSnapshot`) and fed the stream as it is
-  (`Emulator.feedMirror`). A stream the server says to reconnect, or that
-  drops, is opened again with a new ticket and a fresh snapshot; the
+- `Hat.Rex.Pane` is one mirrored pane's life as a second pure machine:
+  told of its ticket, of each thing its stream's thread says, and of that
+  thread's end, it says whether to start a stream, wait and ask again, or
+  rest on a reason. One total function reads every way a data connection
+  can end. A stream is asked for again only when it had given its snapshot
+  or was refused as still held, a bounded number of times in a row with a
+  growing wait; the count starts over once a stream has lasted. A pane at
+  rest always draws why.
+- `Hat.Client.Rex` is the shell around them, and decides nothing. One
+  thread follows the session: it takes the server's messages and what
+  every other thread says, steps the two machines and carries out what
+  they call for, so the order of an attach's requests depends on the
+  server's messages alone, which is what lets a recorded attach be
+  replayed. Each stream of a pane has a thread holding its data connection
+  and its libghostty terminal, born from the server's snapshot
+  (`Emulator.fromSnapshot`) and fed the stream as it is
+  (`Emulator.feedMirror`). The control reader, the stream threads and the
+  waits all run in one `Hat.Scope`: none outlives the attach, and each
+  one's end, an exception included, reaches the follower as a value. The
   control connection is not resumed, so losing it ends the attach.
 - Rex endpoints are a transport decision apart from hat's own wire, which
   stays Unix-socket only. Today a Rex endpoint is a Unix socket too, spoken
