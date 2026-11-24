@@ -70,12 +70,22 @@ spec = describe "Rex control protocol" $ do
             (decodeSessionList <$> payload "1")
                 `shouldReturn` Right [SessionEntry { sessionId = sid, label = "main" }]
             (decodeAttach <$> payload "2") `shouldReturn` Right View
-                { activeWindow = Just wid
+                { revision = 1
+                , label = "main"
+                , activeWindow = Just wid
                 , windows =
                     [ Window
                         { windowId = wid
+                        , label = "main"
                         , focusedBlock = Just bid
-                        , blocks = [Block { blockId = bid, creatorName = Just "com.superlogical.terminal" }]
+                        , zoomedBlock = Nothing
+                        , layers =
+                            [ Layer
+                                { placement = Tiled
+                                , presentation = Shown
+                                , layout = Just (Pane bid)
+                                , blocks = [Block { blockId = bid, creatorName = Just "com.superlogical.terminal" }]
+                                } ]
                         } ]
                 }
             (decodeTicket <$> payload "3") `shouldReturn` Right "<redacted>"
@@ -147,22 +157,53 @@ spec = describe "Rex control protocol" $ do
                 `shouldBe` Right (EventMessage (SessionDestroyed sid))
 
         it "takes absent or null lists as empty and an absent label as none" $ do
-            let bare = View
-                    { activeWindow = Nothing
-                    , windows = [Window { windowId = wid, focusedBlock = Nothing, blocks = [] }] }
+            let bare layers = View
+                    { revision = 3, label = "", activeWindow = Nothing
+                    , windows = [Window
+                        { windowId = wid, label = "", focusedBlock = Nothing
+                        , zoomedBlock = Nothing, layers }] }
+                viewOf fields = decodeAttach (object ["view" .= object (("revision" .= (3 :: Int)) : fields)])
             decodeSessionList (object []) `shouldBe` Right []
             decodeSessionList (object ["sessions" .= Aeson.Null]) `shouldBe` Right []
             decodeSessionList (object ["sessions" .= [object ["session_id" .= sid]]])
                 `shouldBe` Right [SessionEntry { sessionId = sid, label = "" }]
-            decodeAttach (object ["view" .= object ["windows" .= [object ["window_id" .= wid]]]])
-                `shouldBe` Right bare
-            decodeAttach (object ["view" .= object
-                    [ "windows" .= [object
-                        [ "window_id" .= wid
-                        , "layers" .= [object ["blocks" .= Aeson.Null]] ]] ]])
-                `shouldBe` Right bare
-            decodeAttach (object ["view" .= object []])
-                `shouldBe` Right View { activeWindow = Nothing, windows = [] }
+            viewOf ["windows" .= [object ["window_id" .= wid]]] `shouldBe` Right (bare [])
+            viewOf ["windows" .= [object
+                    [ "window_id" .= wid
+                    , "layers" .= [object
+                        [ "kind" .= ("tiled" :: Text), "layout" .= Aeson.Null
+                        , "blocks" .= Aeson.Null ]] ]]]
+                `shouldBe` Right (bare
+                    [Layer { placement = Tiled, presentation = Shown, layout = Nothing, blocks = [] }])
+            viewOf [] `shouldBe` Right View
+                { revision = 3, label = "", activeWindow = Nothing, windows = [] }
+
+        it "draws what it does not know as the protocol says to" $ do
+            let layerOf fields = decodeAttach (object ["view" .= object
+                    [ "revision" .= (1 :: Int)
+                    , "windows" .= [object ["window_id" .= wid, "layers" .= [object fields]]] ]])
+                    >>= \v -> case v.windows of
+                        [Window { layers = [l] }] -> Right l
+                        _ -> Left "not one layer"
+                split dir = object
+                    [ "split" .= object
+                        [ "direction" .= (dir :: Text), "ratio" .= (0.25 :: Double)
+                        , "before" .= object ["block_id" .= bid]
+                        , "after" .= object ["block_id" .= bid] ] ]
+            -- A layer kind from a newer server floats; a state is shown.
+            layerOf [ "kind" .= ("docked" :: Text), "bounds" .= [0.5, 0, 0.5, 1 :: Double]
+                    , "state" .= ("shaded" :: Text), "layout" .= split "diagonal" ]
+                `shouldBe` Right Layer
+                    { placement = Floating Bounds { x = 0.5, y = 0, w = 0.5, h = 1 }
+                    , presentation = Shown
+                    , layout = Just (Split Horizontal 0.25 (Pane bid) (Pane bid))
+                    , blocks = [] }
+            (fmap (.presentation) (layerOf
+                    [ "kind" .= ("floating" :: Text), "bounds" .= [0, 0, 1, 1 :: Double]
+                    , "state" .= ("minimized" :: Text) ]))
+                `shouldBe` Right Minimized
+            (fmap (.layout) (layerOf ["kind" .= ("tiled" :: Text), "layout" .= split "vertical"]))
+                `shouldBe` Right (Just (Split Vertical 0.25 (Pane bid) (Pane bid)))
 
         it "refuses a known event missing the field hat acts on" $
             decodeValue (event "session_destroyed" (object [])) `shouldSatisfy` isLeft

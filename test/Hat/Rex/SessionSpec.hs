@@ -31,9 +31,11 @@ spec = do
         let block n creator = Block { blockId = BlockId n, creatorName = creator }
             terminal n = block n (Just "com.superlogical.terminal")
             window n focused blocks = Window
-                { windowId = WindowId n, focusedBlock = BlockId <$> focused, blocks }
+                { windowId = WindowId n, label = n, focusedBlock = BlockId <$> focused
+                , zoomedBlock = Nothing
+                , layers = [Layer { placement = Tiled, presentation = Shown, layout = Nothing, blocks }] }
             view active windows = View
-                { activeWindow = WindowId <$> active, windows }
+                { revision = 1, label = "main", activeWindow = WindowId <$> active, windows }
 
         it "is the active window's focused block" $
             focusedPane (view (Just "w2")

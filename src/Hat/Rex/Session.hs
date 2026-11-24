@@ -37,7 +37,7 @@ focusedPane view = do
         find (\w -> w.windowId == wid) view.windows
     bid <- maybe (Left "the session's active window has no focused pane") Right win.focusedBlock
     block <- maybe (Left "the focused pane is not in its window's view") Right $
-        find (\b -> b.blockId == bid) win.blocks
+        find (\b -> b.blockId == bid) (concatMap (.blocks) win.layers)
     case block.creatorName of
         Just c | c == terminalCreator -> Right bid
         other -> Left ("the focused pane is not a terminal (its creator is "
