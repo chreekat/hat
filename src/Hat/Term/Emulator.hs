@@ -90,7 +90,7 @@ module Hat.Term.Emulator
 import Control.Concurrent.Async (asyncWithUnmask, wait, waitSTM)
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
-import Control.Exception (bracket, evaluate, finally, mask, onException)
+import Control.Exception (bracket, evaluate, finally, mask, onException, uninterruptibleMask_)
 import Control.Monad (filterM, forM, unless, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
@@ -329,7 +329,9 @@ fromSnapshot limit nextChunk = do
                     c <- nextChunk
                     atomically (putTMVar supplied c)
                     serve worker (c : chunks)
-        giveUp worker = do
+        -- Not to be interrupted: the decoder, told to give up, ends at its
+        -- next read, and what it made by then has no other owner.
+        giveUp worker = uninterruptibleMask_ $ do
             atomically (writeTVar abandoned True)
             (t, _) <- wait worker
             unless (t == nullPtr) (c_free t)
