@@ -8,10 +8,9 @@
 -- closed) need no handling of their own.
 module Hat.Rex.Session
     ( chooseSession
-    , focusedPane
-    , endsAttach
       -- * Following a session
     , Session
+    , followedSession
     , heldView
     , paneTitles
     , Effect (..)
@@ -46,27 +45,6 @@ chooseSession wanted sessions = case wanted of
   where
     orElse a b = maybe b Just a
 
--- | The pane a view shows the user typing into: the focused block of the
--- active window, which must be a terminal.
-focusedPane :: View -> Either Text BlockId
-focusedPane view = do
-    wid <- maybe (Left "the session has no windows") Right view.activeWindow
-    win <- maybe (Left "the session's active window is not in its view") Right $
-        find (\w -> w.windowId == wid) view.windows
-    bid <- maybe (Left "the session's active window has no focused pane") Right win.focusedBlock
-    block <- maybe (Left "the focused pane is not in its window's view") Right $
-        find (\b -> b.blockId == bid) (concatMap (.blocks) win.layers)
-    case block.creatorName of
-        Just c | c == terminalCreator -> Right bid
-        other -> Left ("the focused pane is not a terminal (its creator is "
-            <> maybe "unnamed" id other <> ")")
-
--- | Whether an event means the session attached to is gone.
-endsAttach :: SessionId -> Event -> Bool
-endsAttach sid = \case
-    SessionDestroyed s -> s == sid
-    _ -> False
-
 -- | A session as its client holds it.
 data Session = Session
     { sessionId :: SessionId
@@ -87,6 +65,9 @@ data Session = Session
 -- | Whether the view is being asked for.
 data Fetch = Settled | Fetching
     deriving (Eq, Show)
+
+followedSession :: Session -> SessionId
+followedSession s = s.sessionId
 
 -- | The newest view of the session the client has.
 heldView :: Session -> View

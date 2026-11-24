@@ -1,30 +1,38 @@
--- | @hat attach --rex@: this process as a client of a Rex server. It mirrors
--- the focused pane of a session into a local emulator and draws it over the
--- whole terminal, read-only. No hat server is involved, and nothing is kept
--- between attaches: each starts from the server's snapshot.
+-- | @hat attach --rex@: this process as a client of a Rex server. It shows a
+-- session's active window, read-only: every pane the window draws is
+-- mirrored into a local emulator from its own data connection, and the
+-- panes are drawn at their places with borders and a status line. No hat
+-- server is involved, and nothing is kept between attaches: each pane
+-- starts from the server's snapshot.
 module Hat.Client.Rex
     ( runRexAttach
     , localTerm
     , DetachKeys (..)
     , detachKeys
+    , PaneShown (..)
+    , paneContent
     ) where
 
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (race)
+import Control.Concurrent.Async (Async, async, cancel, race, withAsync)
 import Control.Concurrent.STM
-import Control.Exception (bracket, bracket_, finally)
+import Control.Exception (IOException, bracket, bracket_, displayException, finally, handle)
+import Control.Monad (forM, forM_, join, when)
 import Data.Aeson (Value)
 import Data.Aeson qualified as Aeson
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
 import Data.ByteString.Lazy qualified as BL
 import Data.IORef
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
+import Data.Vector qualified as V
 import GHC.Foreign qualified as GHC
 import GHC.IO.Encoding (getFileSystemEncoding)
-import Network.Socket (Socket, close)
+import Network.Socket (close)
 import System.Environment (lookupEnv)
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath ((</>))
@@ -40,17 +48,19 @@ import Hat.Client.Terminfo (readTermCaps)
 import Hat.Client.Tty
 import Hat.Geometry (Pos (..), Size (..))
 import Hat.Model.Options (defaultOptions, optionArray)
+import Hat.Rex.Compose
 import Hat.Rex.Conn
 import Hat.Rex.Control
 import Hat.Rex.Data
-import Hat.Rex.Session
-import Hat.Rex.Stream (noCarry)
 import Hat.Rex.Log
-import Hat.Rex.Mirror (mirrorChunk)
-import Hat.Rex.View (BlockId (..), SessionId)
-import Hat.Server.Render (composeFrame, diffFrame, fullRedraw)
+import Hat.Rex.Mirror (PaneNews (..), mirrorChunk)
+import Hat.Rex.Session
+import Hat.Rex.Stream (Theme (..), noCarry)
+import Hat.Rex.View
+import Hat.Server.Render (Frame, blankFrame, diffFrame, fullRedraw, paintDefaults, paintPalette)
 import Hat.Server.View (framePeriod)
 import Hat.Term.Caps (TtyTerm, createTerm)
+import Hat.Term.Cell (Cell)
 import Hat.Term.Emulator (Emulator, Screen (..))
 import Hat.Term.Emulator qualified as Emu
 import Hat.Term.Pty (sigWinch)
@@ -67,8 +77,8 @@ refuse = Rejected . TE.encodeUtf8
 andThen :: Attempt a -> (a -> IO ExitReason) -> IO ExitReason
 andThen attempt k = attempt >>= either pure k
 
--- | Attach to a Rex server and show the pane until the user detaches, the
--- pane or its session ends, or the server is lost.
+-- | Attach to a Rex server and show the session's active window until the
+-- user detaches, the session ends, or the server is lost.
 runRexAttach :: RexTarget -> IO ExitReason
 runRexAttach target = do
     inp <- probeTerminal stdInput
@@ -80,16 +90,19 @@ runRexAttach target = do
             path <- B.useAsCStringLen target.socket (GHC.peekCStringLen enc)
             logDir <- lookupEnv "HAT_REX_LOG"
             withLog logDir "control.jsonl" $ \controlLog ->
+                fmap (either refuse id) $
                 withConnection path "/api/control" "rex.control.v1" $ \ws -> do
-                let control = Logged
-                        { conn = ws
-                        , record = \dir -> controlLog . controlLine dir }
-                attachPane control target.session `andThen` \(sid, bid, ticket, early) ->
-                    withLog logDir (streamLogName bid) $ \streamLog ->
-                    withConnection path "/api/data" "rex.data.terminal.v1" $ \stream ->
-                    openStream stream streamLog ticket `andThen` \(nonce, emu, leftover) ->
-                        showPane dialect control sid early
-                            (recvStream stream streamLog) nonce emu leftover
+                    let control = Logged
+                            { conn = ws
+                            , record = \dir -> controlLog . controlLine dir }
+                    attachSession control target.session `andThen` \(session, effects, early) ->
+                        showSession Server { path, logDir } dialect control session effects early
+
+-- | Where the server is, and where the attach is recorded.
+data Server = Server
+    { path :: FilePath          -- ^ its Unix socket
+    , logDir :: Maybe FilePath  -- ^ @HAT_REX_LOG@
+    }
 
 -- | A control connection, and where its messages are recorded.
 data Logged = Logged
@@ -113,16 +126,6 @@ recvControl c = do
         _ -> pure ()
     pure r
 
--- | The next thing from a pane's stream after its handshake, its bytes
--- recorded.
-recvStream :: WsConn -> (ByteString -> IO ()) -> IO Received
-recvStream stream record = do
-    r <- recvMessage stream
-    case r of
-        GotBinary bs -> record bs
-        _ -> pure ()
-    pure r
-
 -- | Run with a writer to a file of the directory @HAT_REX_LOG@ names; with
 -- no directory the writer does nothing.
 withLog :: Maybe FilePath -> FilePath -> ((ByteString -> IO ()) -> IO a) -> IO a
@@ -133,12 +136,6 @@ withLog mdir name body = case mdir of
         withBinaryFile (dir </> name) WriteMode $ \h -> do
             hSetBuffering h NoBuffering
             body (B.hPut h)
-
--- | The file a pane's stream is recorded in.
-streamLogName :: BlockId -> FilePath
-streamLogName (BlockId bid) = "stream-" <> map safe (T.unpack bid) <> ".bin"
-  where
-    safe c = if c == ':' || c == '/' then '-' else c
 
 -- | How this terminal is drawn to.
 localDialect :: Attempt Dialect
@@ -161,20 +158,20 @@ localTerm term caps = createTerm term caps
     (optionArray "terminal-features" defaultOptions)
 
 -- | Run with a WebSocket to the server's socket open at a path, closed
--- with a normal goodbye however the action ends.
-withConnection :: FilePath -> String -> ByteString -> (WsConn -> IO ExitReason) -> IO ExitReason
+-- with a normal goodbye however the action ends. 'Left' says why there is
+-- no connection.
+withConnection :: FilePath -> String -> ByteString -> (WsConn -> IO a) -> IO (Either Text a)
 withConnection path endpoint subprotocol body = connectTo path >>= \case
-    Left NoServer -> pure (refuse ("no Rex server at " <> T.pack path))
+    Left NoServer -> pure (Left ("no Rex server at " <> T.pack path))
     Left (ConnectFailed why) ->
-        pure (refuse ("error connecting to " <> T.pack path <> " (" <> T.pack why <> ")"))
+        pure (Left ("error connecting to " <> T.pack path <> " (" <> T.pack why <> ")"))
     Right sock -> upgraded sock `finally` close sock
   where
-    upgraded :: Socket -> IO ExitReason
     upgraded sock = openWs sock endpoint subprotocol >>= \case
-        Left why -> pure (refuse ("the Rex server refused the connection: " <> why))
-        Right conn -> body conn `finally` closeWs conn 1000
+        Left why -> pure (Left ("the Rex server refused the connection: " <> why))
+        Right conn -> (Right <$> body conn) `finally` closeWs conn 1000
 
--- | How a connection that has ended is reported.
+-- | How a control connection that has ended is reported.
 ended :: Received -> ExitReason
 ended = \case
     PeerClosed c | not (T.null c.reason) ->
@@ -182,28 +179,28 @@ ended = \case
     FramingBroken why -> refuse why
     _ -> ServerDied
 
--- | Greet the server, pick the session and its focused pane, and get a
--- ticket for the pane's stream. Also gives the events that arrived on the
--- way, oldest first.
-attachPane :: Logged -> Maybe Text -> Attempt (SessionId, BlockId, Ticket, [Event])
-attachPane control wanted = do
+-- | Greet the server, pick the session and attach to it. Gives the session
+-- as its view stands, what that view calls for, and the events that
+-- arrived on the way, oldest first.
+attachSession :: Logged -> Maybe Text -> Attempt (Session, [Effect], [(Int, Event)])
+attachSession control wanted = do
     early <- newIORef []
     let -- The next message that is not an event; events are kept.
         next = recvControl control >>= \case
             GotText bs -> case decodeServerMessage bs of
                 Left e -> pure (Left (refuse ("unreadable Rex message: " <> e)))
-                Right (EventMessage _ ev) -> modifyIORef' early (ev :) >> next
+                Right (EventMessage at ev) -> modifyIORef' early ((at, ev) :) >> next
                 Right (UnknownMessage _) -> next
                 Right msg -> pure (Right msg)
             GotBinary _ -> next
             other -> pure (Left (ended other))
-        call :: Int -> Call -> (Value -> Either Text a) -> Attempt a
+        call :: Int -> Call -> (Response -> Value -> Either Text a) -> Attempt a
         call n c decode = do
             sendControl control (request n c)
             let await = next >>= \case
                     Right (ResponseMessage r) | r.id == requestId n -> pure $ case r.result of
                         Left why -> Left (refuse (c.method <> ": " <> why))
-                        Right v -> either (Left . refuse . ((c.method <> ": ") <>)) Right (decode v)
+                        Right v -> either (Left . refuse . ((c.method <> ": ") <>)) Right (decode r v)
                     Right _ -> await
                     Left e -> pure (Left e)
             await
@@ -213,14 +210,13 @@ attachPane control wanted = do
     sendControl control (hello platform)
     next `orEnd` \case
         WelcomeMessage w | Right () <- checkWelcome w ->
-            call 1 sessionList decodeSessionList `orEnd` \sessions ->
+            call 1 sessionList (const decodeSessionList) `orEnd` \sessions ->
             pure (checked (chooseSession wanted sessions)) `orEnd` \session ->
-            call 2 (sessionAttach session.sessionId) decodeAttach `orEnd` \view ->
-            pure (checked (focusedPane view)) `orEnd` \bid ->
-            call 3 (dataConnect session.sessionId bid) (\v -> decodeTicket v >>= ticketFromText)
-                `orEnd` \ticket -> do
+            call 2 (sessionAttach session.sessionId)
+                (\r v -> decodeAttach v >>= attached session.sessionId r.seq)
+                `orEnd` \(followed, effects) -> do
                     events <- reverse <$> readIORef early
-                    pure (Right (session.sessionId, bid, ticket, events))
+                    pure (Right (followed, effects, events))
         WelcomeMessage w -> pure (Left (refuse (either id (const "") (checkWelcome w))))
         _ -> pure (Left (refuse "the Rex server did not start with a welcome"))
   where
@@ -230,69 +226,140 @@ attachPane control wanted = do
         "freebsd" -> "freebsd"
         _ -> "other" :: Text
 
--- | Open a pane's stream with its ticket and decode the snapshot at its
--- head: the channel nonce, the pane's terminal, and the stream bytes
--- already read past the snapshot.
-openStream :: WsConn -> (ByteString -> IO ()) -> Ticket -> Attempt (Nonce, Emulator, ByteString)
-openStream stream record ticket = do
-    sendBinary stream (encodeHello ticket)
-    recvMessage stream >>= \case
-        GotBinary reply -> case decodeHandshakeReply reply of
-            Left e -> pure (Left (refuse e))
-            Right (DataReject why) -> pure (Left (refuse (rejectText why)))
-            Right (DataWelcome nonce) -> do
-                end <- newIORef Nothing
-                let chunk = recvStream stream record >>= \case
-                        GotBinary bs | B.null bs -> chunk
-                                     | otherwise -> pure bs
-                        GotText _ -> chunk
-                        other -> B.empty <$ writeIORef end (Just other)
-                Emu.fromSnapshot historyLimit chunk >>= \case
-                    Right (emu, leftover) -> pure (Right (nonce, emu, leftover))
-                    Left e -> Left . maybe (refuse e) streamOutcome <$> readIORef end
-        GotText _ -> pure (Left (refuse "the Rex server answered the data handshake with text"))
-        other -> pure (Left (ended other))
+-- | The requests the attach itself makes: @session.list@ and
+-- @session.attach@.
+attachRequests :: Int
+attachRequests = 2
+
+-- | A pane's terminal as a frame finds it.
+data PaneShown
+    = PaneOpening  -- ^ its snapshot has not come
+    | PaneScreen
+        (V.Vector (V.Vector Cell))  -- ^ its screen
+        (Maybe Pos)                 -- ^ its cursor, where it shows
+        (Maybe Theme)               -- ^ the default colours its stream last set
+        (Maybe (Maybe Int))
+            -- ^ set once its program is gone, with the exit code where it
+            -- left one
+    | PaneFailed Text  -- ^ why it cannot be shown, for the user
+    deriving (Eq, Show)
+
+-- | What a pane of a window draws: a block that is no terminal says so in
+-- its place, as does a terminal that cannot be mirrored; a terminal whose
+-- program is gone says so on its last row, in tmux's words for a dead
+-- pane. 'Nothing' for a terminal with nothing to draw yet.
+paneContent :: Block -> PaneShown -> Maybe PaneContent
+paneContent block shown
+    | block.creatorName /= Just terminalCreator = Just . noticeContent $
+        "not a terminal: " <> maybe "a block with no creator named" id block.creatorName
+    | otherwise = case shown of
+        PaneOpening -> Nothing
+        PaneFailed why -> Just (noticeContent why)
+        PaneScreen cells cursor theme exited -> Just PaneContent
+            { cells = maybe id painted theme cells
+            , cursor
+            , footer = dead <$> exited }
   where
-    -- tmux's default @history-limit@.
-    historyLimit = 2000
+    painted th = paintPalette th.palette . paintDefaults (th.foreground, th.background)
+    dead = \case
+        Just code -> "Pane is dead (status " <> T.pack (show code) <> ")"
+        Nothing -> "Pane is dead"
 
--- | How the end of a pane's data connection ends the attach.
-streamOutcome :: Received -> ExitReason
-streamOutcome = \case
-    PeerClosed c -> case streamEnd c of
-        PaneGone -> SessionEnded
-        StreamStale -> refuse "the pane's stream has to be opened again"
-        StreamBroken why -> refuse why
-    other -> ended other
+-- | A pane's terminal as its stream has left it.
+data PaneLive
+    = Opening
+    | Live Emulator (Maybe Theme) (Maybe (Maybe Int))
+        -- ^ as 'PaneScreen' has them
+    | Failed Text
 
--- | Draw the pane over the whole terminal and follow its stream until
+-- | A pane being mirrored: its thread, and what passes between it and the
+-- thread following the session.
+data MirroredPane = MirroredPane
+    { thread :: Async ()
+    , live :: TVar PaneLive
+    , ticket :: TMVar (Either Text (Int, Ticket))
+        -- ^ the answer to the pane's latest @data.connect@ with the
+        -- request's number, or why there is no ticket
+    }
+
+-- | What the thread following the session waits on.
+data Inbox
+    = ServerSaid ServerMessage
+    | ControlEnded ExitReason
+    | WantsTicket BlockId  -- ^ a pane's stream has to be opened again
+
+-- | What a request under way will be answered with.
+data Awaited
+    = AwaitView
+    | AwaitTicket BlockId Int  -- ^ for a pane, by the request of a number
+
+-- | Draw the session's active window and follow the session until
 -- something ends the attach.
-showPane
-    :: Dialect -> Logged -> SessionId -> [Event]
-    -> IO Received -> Nonce -> Emulator -> ByteString -> IO ExitReason
-showPane dialect control sid early nextStream nonce emu leftover = do
+showSession
+    :: Server -> Dialect -> Logged -> Session -> [Effect] -> [(Int, Event)] -> IO ExitReason
+showSession server dialect control session0 effects0 early = do
     size <- newTVarIO =<< ttySize
     -- Bumped by whatever changes what a frame would show.
     dirty <- newTVarIO (1 :: Int)
+    shown <- newTVarIO session0
+    panes <- newTVarIO (Map.empty :: Map BlockId MirroredPane)
+    inbox <- newTQueueIO
+    requests <- newIORef attachRequests
+    awaited <- newIORef (Map.empty :: Map Text Awaited)
+    status <- newIORef Nothing
     let touch = modifyTVar' dirty (+ 1)
         onWinch = Catch $ do
             sz <- ttySize
             atomically (writeTVar size sz >> touch)
-        mirror carry bs = fmap fst <$> mirrorChunk nonce emu carry bs <* atomically touch
-        follow carry = nextStream >>= \case
-            GotBinary bs -> mirror carry bs >>= either (pure . refuse) follow
-            GotText _ -> follow carry
-            other -> pure (streamOutcome other)
-        events = \case
-            ev : _ | endsAttach sid ev -> pure SessionEnded
-            _ : rest -> events rest
-            [] -> recvControl control >>= \case
-                GotText bs -> case decodeServerMessage bs of
-                    Left e -> pure (refuse ("unreadable Rex message: " <> e))
-                    Right (EventMessage _ ev) -> events [ev]
-                    Right _ -> events []
-                GotBinary _ -> events []
-                other -> pure (ended other)
+        sid = followedSession session0
+        ask call expecting = do
+            n <- atomicModifyIORef' requests (\n -> (n + 1, n + 1))
+            modifyIORef' awaited (Map.insert (requestId n) (expecting n))
+            sendControl control (request n call)
+        perform = \case
+            FetchView -> ask (sessionView sid) (const AwaitView)
+            OpenStream bid -> do
+                pane <- openPane server (atomically touch)
+                    (atomically (writeTQueue inbox (WantsTicket bid))) bid
+                atomically (modifyTVar' panes (Map.insert bid pane))
+                ask (dataConnect sid bid) (AwaitTicket bid)
+            CloseStream bid -> do
+                gone <- atomically (stateTVar panes (\m -> (Map.lookup bid m, Map.delete bid m)))
+                forM_ gone (cancel . (.thread))
+        -- Take a response: how the session steps, or why the attach ends.
+        answer s r = atomicModifyIORef' awaited (\m -> (Map.delete r.id m, Map.lookup r.id m)) >>= \case
+            Nothing -> pure (Right (Step s []))
+            Just AwaitView -> pure $ case r.result >>= decodeView of
+                Left why -> Left (refuse ("session.view: " <> why))
+                Right v -> Right (applyView r.seq v s)
+            Just (AwaitTicket bid n) -> do
+                mpane <- Map.lookup bid <$> readTVarIO panes
+                forM_ mpane $ \pane -> atomically . writeTMVar pane.ticket $
+                    (n,) <$> (r.result >>= decodeTicket >>= ticketFromText)
+                pure (Right (Step s []))
+        follow s = atomically (readTQueue inbox) >>= \case
+            ControlEnded why -> pure why
+            WantsTicket bid -> do
+                mirrored <- Map.member bid <$> readTVarIO panes
+                when mirrored (ask (dataConnect sid bid) (AwaitTicket bid))
+                follow s
+            ServerSaid (EventMessage at ev) -> advance (applyEvent at ev s)
+            ServerSaid (ResponseMessage r) -> answer s r >>= either pure advance
+            ServerSaid _ -> follow s
+        advance = \case
+            SessionOver -> pure SessionEnded
+            Step s effects -> do
+                atomically (writeTVar shown s >> touch)
+                mapM_ perform effects
+                follow s
+        reader = recvControl control >>= \case
+            GotText bs -> case decodeServerMessage bs of
+                Left e -> atomically (writeTQueue inbox
+                    (ControlEnded (refuse ("unreadable Rex message: " <> e))))
+                Right msg -> atomically (writeTQueue inbox (ServerSaid msg)) >> reader
+            GotBinary _ -> reader
+            other -> atomically (writeTQueue inbox (ControlEnded (ended other)))
+        closePanes = readTVarIO panes >>= mapM_ (cancel . (.thread))
         keys st = do
             bs <- B.hGetSome stdin 4096
             if B.null bs then pure Detached else case detachKeys st bs of
@@ -303,25 +370,152 @@ showPane dialect control sid early nextStream nonce emu leftover = do
                 g <- readTVar dirty
                 g <$ check (g /= seen)
             sz <- readTVarIO size
-            scr <- Emu.snapshot emu
-            let frame = composeFrame sz scr.cells
-                ops = case prev of
+            (frame, cursor) <- currentFrame status sz shown panes
+            let ops = case prev of
                     Just (psz, pframe) | psz == sz -> diffFrame pframe frame
                     _ -> fullRedraw frame
-                shown = scr.cursorVisible
-                    && scr.cursor.row < fromIntegral sz.rows
-                    && scr.cursor.col < fromIntegral sz.cols
-            B.hPut stdout (opsToAnsi dialect sz (ops <> [CursorAt scr.cursor shown]))
+                at = maybe (CursorAt (Pos 0 0) False) (`CursorAt` True) cursor
+            B.hPut stdout (opsToAnsi dialect sz (ops <> [at]))
             threadDelay framePeriod
             draw (Just (sz, frame)) gen
+    -- The events that came while attaching are the first to be followed.
+    atomically (forM_ early (\(at, ev) -> writeTQueue inbox (ServerSaid (EventMessage at ev))))
     withRawMode $
         bracket_ (B.hPut stdout (enterAltScreen dialect)) (B.hPut stdout (leaveAltScreen dialect)) $
         bracket (installHandler sigWinch onWinch Nothing)
                 (\old -> installHandler sigWinch old Nothing) $ \_ ->
-            either id (either id (either id id)) <$>
-                race (mirror noCarry leftover >>= either (pure . refuse) follow)
-                    (race (events early)
-                        (race (keys AwaitingKey) (draw Nothing 0)))
+        withAsync reader $ \_ ->
+            either id (either id id) <$>
+                race ((mapM_ perform effects0 >> follow session0) `finally` closePanes)
+                    (race (keys AwaitingKey) (draw Nothing 0))
+
+-- | The frame for the session as it stands, and where the cursor shows.
+-- The status rows are kept from one frame to the next while nothing they
+-- draw has changed.
+currentFrame
+    :: IORef (Maybe ((Int, View, Map BlockId Text), [V.Vector Cell]))
+    -> Size -> TVar Session -> TVar (Map BlockId MirroredPane) -> IO (Frame, Maybe Pos)
+currentFrame statusMemo sz shown panes = do
+    session <- readTVarIO shown
+    mirrored <- readTVarIO panes
+    let view = heldView session
+        key = (fromIntegral sz.cols, view, paneTitles session)
+    status <- readIORef statusMemo >>= \case
+        Just (k, rows) | k == key -> pure rows
+        _ -> do
+            let rows = statusRows (fromIntegral sz.cols) view (paneTitles session)
+            rows <$ writeIORef statusMemo (Just (key, rows))
+    case activeWindowOf view of
+        Nothing -> pure (blankFrame sz, Nothing)
+        Just win -> do
+            contents <- forM (shownBlocks win) $ \b -> do
+                state <- maybe (pure PaneOpening) paneShown (Map.lookup b.blockId mirrored)
+                pure (maybe [] (\c -> [(b.blockId, c)]) (paneContent b state))
+            pure (rexFrame sz status win (Map.fromList (concat contents)))
+
+-- | A pane's terminal now.
+paneShown :: MirroredPane -> IO PaneShown
+paneShown pane = readTVarIO pane.live >>= \case
+    Opening -> pure PaneOpening
+    Failed why -> pure (PaneFailed why)
+    Live emu theme exited -> do
+        scr <- Emu.snapshot emu
+        pure (PaneScreen scr.cells
+            (if scr.cursorVisible then Just scr.cursor else Nothing) theme exited)
+
+-- | How a pane's stream left off.
+data StreamFate
+    = PaneClosed  -- ^ nothing more will come of the pane
+    | Reopen      -- ^ a new stream can be asked for
+
+-- | Start mirroring a pane's terminal. The pane waits for a ticket, opens
+-- the stream it is for and follows it; it calls the first action whenever
+-- what it shows has changed, and the second when it needs another ticket,
+-- which it does when a stream that had begun is cut short. A stream that
+-- cannot begin, or cannot be followed, leaves the pane saying why.
+openPane :: Server -> IO () -> IO () -> BlockId -> IO MirroredPane
+openPane server touch askAgain bid = do
+    live <- newTVarIO Opening
+    ticket <- newEmptyTMVarIO
+    let failed why = atomically (writeTVar live (Failed why)) >> touch
+        streams = atomically (takeTMVar ticket) >>= \case
+            Left why -> failed ("data.connect: " <> why)
+            Right (n, t) -> mirrorStream server touch bid live n t >>= \case
+                Left why -> failed why
+                Right PaneClosed -> pure ()
+                Right Reopen -> askAgain >> streams
+    thread <- async (handle (\(e :: IOException) -> failed (T.pack (displayException e))) streams)
+    pure MirroredPane { thread, live, ticket }
+
+-- | Open a pane's stream with a ticket and follow it to its end, keeping
+-- the pane's terminal as the stream leaves it. The number is that of the
+-- request the ticket answered, which names the stream's record. 'Left'
+-- says why the pane cannot be mirrored.
+mirrorStream
+    :: Server -> IO () -> BlockId -> TVar PaneLive -> Int -> Ticket -> IO (Either Text StreamFate)
+mirrorStream server touch bid live n t =
+    withLog server.logDir (name <> ".bin") $ \bytes ->
+    withLog server.logDir (name <> ".jsonl") $ \events ->
+    fmap join . withConnection server.path "/api/data" "rex.data.terminal.v1" $ \stream -> do
+        let note = events . streamLine
+            recv = recvMessage stream >>= \r -> r <$ case r of
+                GotBinary bs -> bytes bs >> note (StreamMessage (B.length bs))
+                PeerClosed c -> note (StreamClosed c)
+                ConnectionLost -> note StreamLost
+                _ -> pure ()
+        sendBinary stream (encodeHello t)
+        recvMessage stream >>= \case
+            GotBinary reply -> case decodeHandshakeReply reply of
+                Left e -> pure (Left e)
+                Right (DataReject why) -> pure (Left (rejectText why))
+                Right (DataWelcome nonce) -> do
+                    note (StreamOpened bid nonce)
+                    end <- newIORef Nothing
+                    let chunk = recv >>= \case
+                            GotBinary bs | B.null bs -> chunk
+                                         | otherwise -> pure bs
+                            GotText _ -> chunk
+                            other -> B.empty <$ writeIORef end (Just other)
+                        follow emu carry bs = mirrorChunk nonce emu carry bs >>= \case
+                            Left why -> pure (Left why)
+                            Right (carry', news) -> do
+                                atomically (modifyTVar' live (\l -> foldl told l news))
+                                touch
+                                next emu carry'
+                        next emu carry = recv >>= \case
+                            GotBinary bs -> follow emu carry bs
+                            GotText _ -> next emu carry
+                            other -> pure (streamFate other)
+                    Emu.fromSnapshot historyLimit chunk >>= \case
+                        Right (emu, leftover) -> do
+                            atomically (writeTVar live (Live emu Nothing Nothing))
+                            follow emu noCarry leftover
+                        Left e -> readIORef end >>= \ended' -> pure $ case streamFate <$> ended' of
+                            Nothing -> Left e
+                            Just (Right PaneClosed) -> Right PaneClosed
+                            Just (Right Reopen) -> Left "the pane's stream ended before its snapshot came"
+                            Just (Left why) -> Left why
+            GotText _ -> pure (Left "the Rex server answered the data handshake with text")
+            PeerClosed c -> pure (streamFate (PeerClosed c))
+            _ -> pure (Left "the pane's data connection was lost during its handshake")
+  where
+    name = "stream-" <> show n
+    -- tmux's default @history-limit@.
+    historyLimit = 2000
+    told l news = case (l, news) of
+        (Live emu _ exited, NewTheme theme) -> Live emu (Just theme) exited
+        (Live emu theme _, ProgramExited code) -> Live emu theme (Just code)
+        _ -> l
+
+-- | What the end of a pane's data connection means for the pane.
+streamFate :: Received -> Either Text StreamFate
+streamFate = \case
+    PeerClosed c -> case streamEnd c of
+        PaneGone -> Right PaneClosed
+        StreamStale -> Right Reopen
+        StreamBroken why -> Left why
+    FramingBroken why -> Left why
+    _ -> Right Reopen
 
 -- | Where the detach chord stands.
 data DetachKeys
@@ -330,7 +524,7 @@ data DetachKeys
     deriving (Eq, Show)
 
 -- | Follow typed bytes for a detach: tmux's @C-b d@, or a bare @q@ while
--- the pane is read-only. 'Nothing' once one is typed.
+-- the window is read-only. 'Nothing' once one is typed.
 detachKeys :: DetachKeys -> ByteString -> Maybe DetachKeys
 detachKeys st bs = case B.uncons bs of
     Nothing -> Just st

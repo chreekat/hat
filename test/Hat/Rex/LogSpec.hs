@@ -2,7 +2,10 @@ module Hat.Rex.LogSpec (spec) where
 
 import Test.Hspec
 
+import Hat.Rex.Conn (Close (..))
+import Hat.Rex.Data (Nonce (..))
 import Hat.Rex.Log
+import Hat.Rex.View (BlockId (..))
 
 spec :: Spec
 spec = describe "Rex attach log" $ do
@@ -20,3 +23,15 @@ spec = describe "Rex attach log" $ do
 
     it "records what is not JSON as text" $
         controlLine ServerToClient "oops" `shouldBe` "{\"dir\":\"s2c\",\"msg\":\"oops\"}\n"
+
+    it "records what happens on a pane's stream, a line each" $
+        map streamLine
+            [ StreamOpened (BlockId "block:1") (Nonce 18446744073709551615)
+            , StreamMessage 1371
+            , StreamClosed Close { code = 4000, reason = "block closed" }
+            , StreamLost ]
+            `shouldBe`
+                [ "{\"block_id\":\"block:1\",\"nonce\":18446744073709551615}\n"
+                , "{\"bin\":1371}\n"
+                , "{\"close\":4000,\"reason\":\"block closed\"}\n"
+                , "{\"lost\":true}\n" ]
