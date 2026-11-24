@@ -1,0 +1,280 @@
+-- | One mirrored pane's life, as a client of a Rex server decides it: from
+-- the ticket asked for it, through each stream of its terminal, to the
+-- words it rests on when no more will come.
+--
+-- The machine is told everything that happens to the pane, the end of
+-- each stream's thread included, and says what to do. It does nothing
+-- itself and reads no clock: a wait is something it asks for and is told
+-- the end of.
+module Hat.Rex.Pane
+    ( -- * State
+      PaneState
+    , Phase (..)
+    , Screen (..)
+    , Program (..)
+    , phaseOf
+      -- * Stepping
+    , PaneEvent (..)
+    , ConnectionEnd (..)
+    , PaneEffect (..)
+    , opened
+    , step
+      -- * What it decides by
+    , StreamOutcome (..)
+    , Began (..)
+    , connectionOutcome
+    , rejectOutcome
+    , reopenDelays
+    , settleDelay
+      -- * Drawing
+    , PaneView (..)
+    , paneView
+    ) where
+
+import Data.Text (Text)
+import Data.Text qualified as T
+
+import Hat.Rex.Conn (Close (..))
+import Hat.Rex.Data (RejectReason (..), Ticket, rejectText)
+import Hat.Rex.Mirror (PaneNews (..))
+import Hat.Rex.Stream (Theme)
+import Hat.Scope (ThreadEnd (..))
+
+-- | A pane as its client holds it.
+data PaneState = PaneState
+    { phase :: Phase
+    , screen :: Screen
+    , reopened :: Int
+        -- ^ how many times in a row a stream has been asked for again
+        -- with none since lasting 'settleDelay'
+    , stream :: Int
+        -- ^ how many streams have been started: the number of the one
+        -- running, or last run
+    }
+    deriving (Eq, Show)
+
+-- | Where a pane stands. A stream's thread runs in exactly the phases
+-- from 'Handshaking' to 'Finishing'.
+data Phase
+    = AwaitingTicket
+    | Handshaking
+    | AwaitingSnapshot
+    | Mirroring
+    | Finishing StreamOutcome
+        -- ^ how the stream left off is known; its thread has yet to end
+    | Retrying Text  -- ^ waiting to ask for a stream again; why the last ended
+    | Over Text      -- ^ no more will come of the pane; why
+    | Failed Text    -- ^ the pane cannot be mirrored; why
+    | Dropped        -- ^ the view shows the pane no longer
+    deriving (Eq, Show)
+
+-- | The terminal a pane has to draw, from the stream running or an
+-- earlier one.
+data Screen
+    = NoScreen
+    | Screen (Maybe Theme) Program
+        -- ^ with the default colours and the word of its program its
+        -- stream last gave
+    deriving (Eq, Show)
+
+-- | The program in a terminal.
+data Program
+    = Running
+    | Gone (Maybe Int)  -- ^ with its exit code, where it left one
+    deriving (Eq, Show)
+
+phaseOf :: PaneState -> Phase
+phaseOf s = s.phase
+
+-- | Something that happened to a pane.
+data PaneEvent
+    = TicketCame Int Ticket
+        -- ^ the answer to the @data.connect@ of that request number
+    | TicketRefused Text
+    | Welcomed
+    | Refused RejectReason
+    | HandshakeBroken Text  -- ^ no connection, or no handshake over it; why
+    | SnapshotCame
+    | SnapshotUndecodable Text
+    | News PaneNews
+    | Unfollowable Text     -- ^ the stream holds what cannot be read; what
+    | ConnectionEnded ConnectionEnd
+    | ThreadEnded ThreadEnd
+        -- ^ the stream's thread is no more, and so its connection is
+        -- closed
+    | Settled Int   -- ^ the wait 'SettleAfter' asked for, for that stream, is over
+    | RetryDue Int  -- ^ the wait 'RetryAfter' asked for, for that stream, is over
+    | Unshown       -- ^ the view no longer shows the pane
+    deriving (Eq, Show)
+
+-- | How a data connection ended.
+data ConnectionEnd
+    = ClosedByServer Close
+    | Lost                  -- ^ with no close
+    | Garbled Text          -- ^ what came was not WebSocket; how
+    deriving (Eq, Show)
+
+-- | Something for the pane's owner to do.
+data PaneEffect
+    = AskTicket
+    | StartStream Int Int Ticket
+        -- ^ run a thread for the stream of that number, with the ticket
+        -- the request of that number got
+    | StopStream           -- ^ cancel the stream's thread
+    | SettleAfter Int Int  -- ^ say 'Settled' for that stream after so many microseconds
+    | RetryAfter Int Int   -- ^ say 'RetryDue' for that stream after so many microseconds
+    deriving (Eq, Show)
+
+-- | A pane the view has begun to show.
+opened :: (PaneState, [PaneEffect])
+opened =
+    ( PaneState { phase = AwaitingTicket, screen = NoScreen, reopened = 0, stream = 0 }
+    , [AskTicket] )
+
+-- | Whether a pane's stream had given its snapshot.
+data Began = BeforeSnapshot | AfterSnapshot
+    deriving (Eq, Show)
+
+-- | How a stream left off; each with words for the user.
+data StreamOutcome
+    = StreamOver Text    -- ^ for good: the pane closed, or its stream ended
+    | StreamCut Text     -- ^ short, having begun: another can be asked for
+    | StreamBusy Text
+        -- ^ refused because the server still holds this client's last
+        -- stream of the pane: another can be asked for
+    | StreamFailed Text  -- ^ the pane cannot be mirrored
+    deriving (Eq, Show)
+
+-- | What the end of a pane's data connection means. A stream is asked for
+-- again only when it had begun: one cut short before its snapshot has
+-- failed.
+connectionOutcome :: Began -> ConnectionEnd -> StreamOutcome
+connectionOutcome began = \case
+    ClosedByServer c
+        | c.code == 4000 || c.code == 1000 -> StreamOver (closed "ended" c)
+        | stale c -> cut (closed "closed" c)
+        | otherwise -> StreamFailed (closed "closed" c)
+    Lost -> cut "the pane's data connection was lost"
+    Garbled why -> StreamFailed why
+  where
+    stale c = (c.code == 1001 && c.reason == "keepalive timeout")
+        || (c.code == 1013 && c.reason /= "data handshake rejected")
+    cut why = case began of
+        AfterSnapshot -> StreamCut why
+        BeforeSnapshot -> StreamFailed (why <> ", before its snapshot came")
+    closed how c = "the pane's stream " <> how <> ": "
+        <> (if T.null c.reason then "" else c.reason <> " ")
+        <> "(status " <> T.pack (show c.code) <> ")"
+
+-- | What the server's refusal of a data connection means.
+rejectOutcome :: RejectReason -> StreamOutcome
+rejectOutcome = \case
+    AlreadyConnected -> StreamBusy (rejectText AlreadyConnected)
+    why -> StreamFailed (rejectText why)
+
+-- | The waits, in microseconds, before each time in a row a stream is
+-- asked for again. After the last of them a pane's stream is not asked
+-- for again.
+reopenDelays :: [Int]
+reopenDelays = [100_000, 200_000, 400_000, 800_000, 1_600_000]
+
+-- | How long, in microseconds, a stream has to go on past its snapshot
+-- for the next asking-again to count as the first.
+settleDelay :: Int
+settleDelay = 10_000_000
+
+-- | Take what happened to a pane. What does not concern the pane where it
+-- stands changes nothing.
+step :: PaneState -> PaneEvent -> (PaneState, [PaneEffect])
+step s event = case (s.phase, event) of
+    (Dropped, _) -> still
+    (_, Unshown) -> (s { phase = Dropped }, [ StopStream | threadRuns s.phase ])
+
+    (AwaitingTicket, TicketCame n ticket) ->
+        ( s { phase = Handshaking, stream = s.stream + 1 }
+        , [StartStream (s.stream + 1) n ticket] )
+    (AwaitingTicket, TicketRefused why) -> rest (Failed ("data.connect: " <> why))
+
+    (Handshaking, Welcomed) -> to AwaitingSnapshot
+    (Handshaking, Refused why) -> finishing (rejectOutcome why)
+    (Handshaking, HandshakeBroken why) -> finishing (StreamFailed why)
+    (Handshaking, ConnectionEnded end) -> finishing (connectionOutcome BeforeSnapshot end)
+
+    (AwaitingSnapshot, SnapshotCame) ->
+        ( s { phase = Mirroring, screen = Screen Nothing Running }
+        , [SettleAfter s.stream settleDelay] )
+    (AwaitingSnapshot, SnapshotUndecodable why) -> finishing (StreamFailed why)
+    (AwaitingSnapshot, ConnectionEnded end) -> finishing (connectionOutcome BeforeSnapshot end)
+
+    (Mirroring, News news) -> (s { screen = told news s.screen }, [])
+    (Mirroring, Unfollowable why) -> finishing (StreamFailed why)
+    (Mirroring, ConnectionEnded end) -> finishing (connectionOutcome AfterSnapshot end)
+    (Mirroring, Settled n) | n == s.stream -> (s { reopened = 0 }, [])
+
+    (Finishing outcome, ThreadEnded _) -> after outcome
+    (phase, ThreadEnded end) | threadRuns phase -> after . StreamFailed $ case end of
+        Died why -> "the pane's stream failed: " <> why
+        Returned -> "the pane's stream stopped without a word"
+        Cancelled -> "the pane's stream was stopped"
+
+    (Retrying _, RetryDue n) | n == s.stream -> (s { phase = AwaitingTicket }, [AskTicket])
+
+    _ -> still
+  where
+    still = (s, [])
+    to phase = (s { phase }, [])
+    rest = to
+    finishing outcome = to (Finishing outcome)
+    -- The stream's thread has ended: rest, or ask again.
+    after = \case
+        StreamOver why -> rest (Over why)
+        StreamFailed why -> rest (Failed why)
+        StreamCut why -> again why
+        StreamBusy why -> again why
+    again why = case drop s.reopened reopenDelays of
+        wait : _ -> (s { phase = Retrying why, reopened = s.reopened + 1 }, [RetryAfter s.stream wait])
+        [] -> rest (Failed (why <> "; asking for it again did not help"))
+    told news = \case
+        NoScreen -> NoScreen
+        Screen theme program -> case news of
+            NewTheme t -> Screen (Just t) program
+            ProgramExited code -> Screen theme (Gone code)
+
+-- | Whether a stream's thread runs in a phase.
+threadRuns :: Phase -> Bool
+threadRuns = \case
+    Handshaking -> True
+    AwaitingSnapshot -> True
+    Mirroring -> True
+    Finishing _ -> True
+    AwaitingTicket -> False
+    Retrying _ -> False
+    Over _ -> False
+    Failed _ -> False
+    Dropped -> False
+
+-- | What a pane draws.
+data PaneView
+    = ViewNothing  -- ^ nothing yet
+    | ViewTerminal (Maybe Theme) (Maybe Text)
+        -- ^ its terminal in those default colours, with a line about it
+        -- for its last row
+    | ViewNotice Text
+    deriving (Eq, Show)
+
+-- | A pane at rest says why: over its terminal's last row when it has a
+-- terminal, in its place when it has none. A terminal whose program is
+-- gone says that, in tmux's words for a dead pane, while its stream goes
+-- on. A pane waiting to ask for its stream again and with no terminal
+-- says why it waits.
+paneView :: PaneState -> PaneView
+paneView s = case (s.phase, s.screen) of
+    (Failed why, _) -> ViewNotice why
+    (Over why, NoScreen) -> ViewNotice why
+    (Over why, Screen theme _) -> ViewTerminal theme (Just why)
+    (Retrying why, NoScreen) -> ViewNotice (why <> "; asking for it again")
+    (_, NoScreen) -> ViewNothing
+    (_, Screen theme program) -> ViewTerminal theme $ case program of
+        Running -> Nothing
+        Gone (Just code) -> Just ("Pane is dead (status " <> T.pack (show code) <> ")")
+        Gone Nothing -> Just "Pane is dead"

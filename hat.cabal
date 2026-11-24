@@ -109,6 +109,7 @@ library
         Hat.Rex.Layout
         Hat.Rex.Log
         Hat.Rex.Mirror
+        Hat.Rex.Pane
         Hat.Rex.Session
         Hat.Rex.Stream
         Hat.Rex.View
@@ -372,6 +373,7 @@ test-suite hat-test
         Hat.Rex.DataSpec
         Hat.Rex.LayoutSpec
         Hat.Rex.LogSpec
+        Hat.Rex.PaneSpec
         Hat.Rex.ReplayServer
         Hat.Rex.ReplaySpec
         Hat.Rex.ScenarioSpec
