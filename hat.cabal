@@ -365,10 +365,12 @@ test-suite hat-test
         Hat.Rex.ComposeSpec
         Hat.Rex.ConnSpec
         Hat.Rex.ControlSpec
+        Hat.Rex.Corpus
         Hat.Rex.DataSpec
         Hat.Rex.LayoutSpec
         Hat.Rex.LogSpec
         Hat.Rex.ReplaySpec
+        Hat.Rex.ScenarioSpec
         Hat.Rex.SessionSpec
         Hat.Rex.StreamSpec
         Hat.Model.PasteBuffersSpec

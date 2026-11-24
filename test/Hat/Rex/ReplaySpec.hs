@@ -9,38 +9,22 @@ import Data.Aeson.Types (parseEither, withObject, (.:))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
 import Data.Either (isLeft)
-import Data.IORef
-import Data.List (dropWhileEnd)
 import Data.Text (Text)
 import Data.Text qualified as T
 import System.Timeout (timeout)
 import Test.Hspec
 
 import Hat.Geometry (Size (..))
+import Hat.Rex.Corpus (chunked, screenLines)
 import Hat.Rex.Data (Nonce (..))
 import Hat.Rex.Mirror (mirrorChunk)
 import Hat.Rex.Stream (noCarry)
 import Hat.Term.Emulator
 
--- | An action yielding these chunks in turn, then the end of the stream.
-chunked :: [ByteString] -> IO (IO ByteString)
-chunked chunks = do
-    left <- newIORef chunks
-    pure $ atomicModifyIORef' left $ \case
-        c : rest -> (rest, c)
-        [] -> ([], B.empty)
-
 chunksOf :: Int -> ByteString -> [ByteString]
 chunksOf n bs
     | B.null bs = []
     | otherwise = let (a, b) = B.splitAt n bs in a : chunksOf n b
-
--- | The screen as lines without trailing blanks, like Rex's
--- @terminal.format@.
-screenLines :: Emulator -> IO [Text]
-screenLines e = do
-    scr <- snapshot e
-    pure (dropWhileEnd T.null [ T.stripEnd (screenRowText scr r) | r <- [0 .. fromIntegral scr.size.rows - 1] ])
 
 -- | Mirror a whole stream: the snapshot, then every chunk in order.
 mirror :: Nonce -> [ByteString] -> IO (Either Text Emulator)

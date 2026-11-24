@@ -1,0 +1,1 @@
+{"block:01a20dc7-31a3-7b2a-827e-eee5c3c23f37":"$ echo left-$((1+1))\nleft-2\n$ echo 12345678901234567890123\n4567890wrapped\n123456789012345678901234567890\nwrapped\n$ printf '\\033]2;my-title\\007'\n$ ","block:01a20dc7-31de-7160-9a81-bf95bc81d2a7":"$ echo right-$((2+2))\nright-4\n$ ","block:01a20dc7-34a8-74cb-9f0a-725726ceb235":"$ echo in-two\nin-two\n$ "}

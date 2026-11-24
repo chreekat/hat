@@ -2,35 +2,14 @@ module Hat.Rex.ControlSpec (spec) where
 
 import Data.Aeson (Value, object, (.=))
 import Data.Aeson qualified as Aeson
-import Data.Aeson.Types (parseEither, withObject, (.:))
-import Data.ByteString qualified as B
-import Data.ByteString.Char8 qualified as B8
 import Data.ByteString.Lazy qualified as BL
 import Data.Either (isLeft)
 import Data.Text (Text)
 import Test.Hspec
 
 import Hat.Rex.Control
+import Hat.Rex.Corpus (Direction (..), transcript)
 import Hat.Rex.View
-
--- | Which way a transcript line went.
-data Direction = ClientToServer | ServerToClient
-    deriving (Eq, Show)
-
--- | A revision's recorded control transcript: one message per line, never
--- edited. A new revision appends a directory.
-transcript :: FilePath -> IO [(Direction, Value)]
-transcript revision = do
-    raw <- B.readFile ("test/fixtures/rex/" <> revision <> "/control.jsonl")
-    either fail pure (mapM line (B8.lines raw))
-  where
-    line l = Aeson.eitherDecodeStrict l >>= parseEither (withObject "line" $ \o -> do
-        dir <- o .: "dir" >>= \case
-            ("c2s" :: Text) -> pure ClientToServer
-            "s2c" -> pure ServerToClient
-            other -> fail ("direction " <> show other)
-        msg <- o .: "msg"
-        pure (dir, msg))
 
 decodeValue :: Value -> Either Text ServerMessage
 decodeValue = decodeServerMessage . BL.toStrict . Aeson.encode
