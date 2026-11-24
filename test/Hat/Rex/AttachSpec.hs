@@ -16,18 +16,21 @@ import System.Posix.Process (ProcessStatus (..))
 import Test.Hspec
 
 import Hat.PtyDriver
-import Hat.Rex.Control (dataConnect, request)
+import Hat.Client.Rex (platform)
+import Hat.Rex.Control (dataConnect, hello, request)
 import Hat.Rex.Corpus
 import Hat.Rex.ReplayServer
 import Hat.Term.Emulator qualified as Emu
 
 -- | Attach the hat of this build to a server replaying a scenario, wait
 -- for the screen's rows to satisfy something, detach, and expect the
--- client to have sent exactly what the scenario's client did.
+-- client to have sent what the scenario's client did: every message of
+-- it, in its place, and none besides. The scenario's client says hello
+-- from this system, whichever it was recorded on.
 attachTo
     :: FilePath -> [(Direction, Value)] -> [RecordedStream] -> String -> ([Text] -> Bool) -> IO ()
 attachTo hat recorded streams what shown =
-    withReplayServer recorded streams $ \socket home strayed -> do
+    withReplayServer (fromHere recorded) streams $ \socket home strayed -> do
         path <- testPath
         terminfo <- lookupEnv "TERMINFO_DIRS"
         let env = [("PATH", path), ("TERM", "xterm-256color"), ("HOME", home)]
@@ -40,6 +43,12 @@ attachTo hat recorded streams what shown =
             awaitExit d `shouldReturn` Exited ExitSuccess
             (B.isInfixOf "[detached]" <$> readIORef d.transcript) `shouldReturn` True
         strayed `shouldReturn` []
+
+-- | A transcript with its hello as this system's client sends it.
+fromHere :: [(Direction, Value)] -> [(Direction, Value)]
+fromHere = \case
+    (ClientToServer, _) : rest -> (ClientToServer, hello platform) : rest
+    other -> other
 
 -- | The id of a message, when it is a response.
 responseTo :: Value -> Maybe Text
