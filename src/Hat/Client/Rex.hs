@@ -10,16 +10,14 @@ module Hat.Client.Rex
     , platform
     , DetachKeys (..)
     , detachKeys
-    , PaneShown (..)
-    , Program (..)
     , paneContent
     ) where
 
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (Async, async, cancel, race, withAsync)
+import Control.Concurrent.Async (race)
 import Control.Concurrent.STM
-import Control.Exception (IOException, bracket, bracket_, displayException, finally, handle)
-import Control.Monad (forM, forM_, join, when)
+import Control.Exception (bracket, bracket_, finally)
+import Control.Monad (forM, forM_, void, when)
 import Data.Aeson (Value)
 import Data.Aeson qualified as Aeson
 import Data.ByteString (ByteString)
@@ -55,10 +53,12 @@ import Hat.Rex.Conn
 import Hat.Rex.Control
 import Hat.Rex.Data
 import Hat.Rex.Log
-import Hat.Rex.Mirror (PaneNews (..), mirrorChunk)
+import Hat.Rex.Mirror (mirrorChunk)
+import Hat.Rex.Pane
 import Hat.Rex.Session
 import Hat.Rex.Stream (Theme (..), noCarry)
 import Hat.Rex.View
+import Hat.Scope
 import Hat.Server.Render (Frame, blankFrame, diffFrame, fullRedraw, paintDefaults, paintPalette)
 import Hat.Server.View (framePeriod)
 import Hat.Term.Caps (TtyTerm, createTerm)
@@ -237,80 +237,58 @@ platform = case os of
 attachRequests :: Int
 attachRequests = 2
 
--- | A pane's terminal as a frame finds it.
-data PaneShown
-    = PaneOpening  -- ^ its snapshot has not come
-    | PaneScreen
-        (V.Vector (V.Vector Cell))  -- ^ its screen
-        (Maybe Pos)                 -- ^ its cursor, where it shows
-        (Maybe Theme)               -- ^ the default colours its stream last set
-        Program
-    | PaneFailed Text  -- ^ why it cannot be shown, for the user
-    deriving (Eq, Show)
-
--- | The program in a terminal.
-data Program
-    = Running
-    | Gone (Maybe Int)  -- ^ with its exit code, where it left one
-    deriving (Eq, Show)
-
 -- | What a pane of a window draws: a block that is no terminal says so in
--- its place, as does a terminal that cannot be mirrored; a terminal whose
--- program is gone says so on its last row, in tmux's words for a dead
--- pane. 'Nothing' for a terminal with nothing to draw yet.
-paneContent :: Block -> PaneShown -> Maybe PaneContent
-paneContent block shown
+-- its place; a terminal draws as its pane's life has it, from its screen
+-- and cursor where it has them yet.
+paneContent
+    :: Block -> PaneView -> Maybe (V.Vector (V.Vector Cell), Maybe Pos) -> Maybe PaneContent
+paneContent block view screen
     | block.creatorName /= Just terminalCreator = Just . Notice $
         "not a terminal: " <> maybe "a block with no creator named" id block.creatorName
-    | otherwise = case shown of
-        PaneOpening -> Nothing
-        PaneFailed why -> Just (Notice why)
-        PaneScreen cells cursor theme program -> Just $ Terminal TerminalContent
-            { cells = maybe id painted theme cells
-            , cursor
-            , footer = case program of
-                Running -> Nothing
-                Gone (Just code) -> Just ("Pane is dead (status " <> T.pack (show code) <> ")")
-                Gone Nothing -> Just "Pane is dead" }
+    | otherwise = case (view, screen) of
+        (ViewNotice why, _) -> Just (Notice why)
+        (ViewTerminal theme footer, Just (cells, cursor)) -> Just $ Terminal TerminalContent
+            { cells = maybe id painted theme cells, cursor, footer }
+        (ViewTerminal _ _, Nothing) -> Nothing
+        (ViewNothing, _) -> Nothing
   where
     painted th = paintPalette th.palette . paintDefaults (th.foreground, th.background)
 
--- | A pane's terminal as its stream has left it.
-data PaneLive
-    = Opening
-    | Live Emulator (Maybe Theme) Program
-        -- ^ as 'PaneScreen' has them
-    | Failed Text
-
--- | A pane being mirrored: its thread, and what passes between it and the
--- thread following the session.
+-- | A pane being mirrored.
 data MirroredPane = MirroredPane
-    { thread :: Async ()
-    , live :: TVar PaneLive
-    , ticket :: TicketSlot
+    { opening :: Int
+        -- ^ which opening of a pane this is, of all the attach has made:
+        -- what is said to a pane names it, and is dropped once the pane
+        -- is closed
+    , life :: TVar PaneState
+    , terminal :: TVar (Maybe Emulator)
+        -- ^ the terminal its latest stream to give a snapshot was born
+        -- with
+    , streaming :: IORef (Maybe Task)  -- ^ its latest stream's thread
     }
 
--- | Where a pane finds the answer to the @data.connect@ made for it: the
--- ticket with the request's number, or why there is none.
-type TicketSlot = TMVar (Either Text (Int, Ticket))
-
--- | What the thread following the session waits on.
+-- | What the thread following the session waits on: everything that
+-- happens to the attach comes to it here, the ends of the attach's other
+-- threads included.
 data Inbox
     = ServerSaid ServerMessage
     | ControlEnded ExitReason
-    | WantsTicket BlockId TicketSlot
-        -- ^ the pane with this slot needs its stream opened again
+    | PaneSaid BlockId Int PaneEvent  -- ^ to the pane of that block and opening
 
 -- | What a request under way will be answered with.
 data Awaited
     = AwaitView
-    | AwaitTicket TicketSlot Int  -- ^ for a pane, by the request of a number
+    | AwaitSessions
+    | AwaitTicket BlockId Int Int
+        -- ^ for the pane of that block and opening, by the request of
+        -- that number
 
 -- | Draw the session's active window and follow the session until
--- something ends the attach.
+-- something ends the attach. Every thread but the three raced at the end
+-- runs in one scope and tells this one of its end.
 showSession
     :: Server -> Dialect -> Logged -> Session -> [Effect] -> [(Int, Event)] -> IO ExitReason
-showSession server dialect control session0 effects0 early = do
+showSession server dialect control session0 effects0 early = withScope $ \scope -> do
     size <- newTVarIO =<< ttySize
     -- Bumped by whatever changes what a frame would show.
     dirty <- newTVarIO (1 :: Int)
@@ -318,6 +296,7 @@ showSession server dialect control session0 effects0 early = do
     panes <- newTVarIO (Map.empty :: Map BlockId MirroredPane)
     inbox <- newTQueueIO
     requests <- newIORef attachRequests
+    openings <- newIORef (0 :: Int)
     awaited <- newIORef (Map.empty :: Map Text Awaited)
     status <- newIORef Nothing
     let touch = modifyTVar' dirty (+ 1)
@@ -325,43 +304,60 @@ showSession server dialect control session0 effects0 early = do
             sz <- ttySize
             atomically (writeTVar size sz >> touch)
         sid = followedSession session0
+        tell = atomically . writeTQueue inbox
         ask call expecting = do
             n <- atomicModifyIORef' requests (\n -> (n + 1, n + 1))
             modifyIORef' awaited (Map.insert (requestId n) (expecting n))
             sendControl control (request n call)
+        after wait what = void (forkIn scope (\_ -> pure ()) (threadDelay wait >> what))
+        -- Carry out what a pane's life calls for.
+        act bid pane = \case
+            AskTicket -> ask (dataConnect sid bid) (AwaitTicket bid pane.opening)
+            StartStream _ n ticket -> do
+                let say = tell . PaneSaid bid pane.opening
+                task <- forkIn scope (say . ThreadEnded) $
+                    mirrorStream server (atomically touch) say pane.terminal bid n ticket
+                writeIORef pane.streaming (Just task)
+            -- Waits for the stream's connection to be closed: the server
+            -- gives a client one stream of a block at a time.
+            StopStream -> readIORef pane.streaming >>= mapM_ stopTask
+            SettleAfter k wait -> after wait (tell (PaneSaid bid pane.opening (Settled k)))
+            RetryAfter k wait -> after wait (tell (PaneSaid bid pane.opening (RetryDue k)))
+        -- Tell a pane what happened to it.
+        happened bid pane event = do
+            effects <- atomically (stateTVar pane.life (\l -> let (l', es) = step l event in (es, l')) <* touch)
+            mapM_ (act bid pane) effects
+        toPane bid opening event = do
+            current <- Map.lookup bid <$> readTVarIO panes
+            forM_ current $ \pane -> when (pane.opening == opening) (happened bid pane event)
         perform = \case
             FetchView -> ask (sessionView sid) (const AwaitView)
+            ListSessions -> ask sessionList (const AwaitSessions)
             OpenStream bid -> do
-                pane <- openPane server (atomically touch)
-                    (atomically . writeTQueue inbox . WantsTicket bid) bid
+                opening <- atomicModifyIORef' openings (\n -> (n + 1, n + 1))
+                pane <- MirroredPane opening <$> newTVarIO (fst opened) <*> newTVarIO Nothing <*> newIORef Nothing
                 atomically (modifyTVar' panes (Map.insert bid pane))
-                ask (dataConnect sid bid) (AwaitTicket pane.ticket)
-            -- Waits for the pane's connection to be closed: the server
-            -- gives a client one stream of a block at a time.
+                mapM_ (act bid pane) (snd opened)
             CloseStream bid -> do
                 gone <- atomically (stateTVar panes (\m -> (Map.lookup bid m, Map.delete bid m)))
-                forM_ gone (cancel . (.thread))
-        -- Take a response: how the session steps, or why the attach ends.
+                forM_ gone (\pane -> happened bid pane Unshown)
+        -- Take a response: how the session steps.
         answer s r = atomicModifyIORef' awaited (\m -> (Map.delete r.id m, Map.lookup r.id m)) >>= \case
-            Nothing -> pure (Right (Step s []))
+            Nothing -> pure (Step s [])
             Just AwaitView -> pure $ case r.result >>= decodeView of
-                Left why -> Left (refuse ("session.view: " <> why))
-                Right v -> Right (applyView r.seq v s)
-            Just (AwaitTicket slot n) -> do
-                atomically . writeTMVar slot $
-                    (n,) <$> (r.result >>= decodeTicket >>= ticketFromText)
-                pure (Right (Step s []))
+                Left why -> viewFailed why s
+                Right v -> applyView r.seq v s
+            Just AwaitSessions -> pure (applySessions (r.result >>= decodeSessionList) s)
+            Just (AwaitTicket bid opening n) -> do
+                toPane bid opening $ case r.result >>= decodeTicket >>= ticketFromText of
+                    Left why -> TicketRefused why
+                    Right ticket -> TicketCame n ticket
+                pure (Step s [])
         follow s = atomically (readTQueue inbox) >>= \case
             ControlEnded why -> pure why
-            -- Only for the pane now mirroring the block: one closed since
-            -- it asked has no use for a ticket.
-            WantsTicket bid slot -> do
-                current <- Map.lookup bid <$> readTVarIO panes
-                when (fmap (.ticket) current == Just slot)
-                    (ask (dataConnect sid bid) (AwaitTicket slot))
-                follow s
+            PaneSaid bid opening event -> toPane bid opening event >> follow s
             ServerSaid (EventMessage at ev) -> advance (applyEvent at ev s)
-            ServerSaid (ResponseMessage r) -> answer s r >>= either pure advance
+            ServerSaid (ResponseMessage r) -> answer s r >>= advance
             ServerSaid _ -> follow s
         advance = \case
             SessionOver -> pure SessionEnded
@@ -372,12 +368,16 @@ showSession server dialect control session0 effects0 early = do
                 follow s
         reader = recvControl control >>= \case
             GotText bs -> case decodeServerMessage bs of
-                Left e -> atomically (writeTQueue inbox
-                    (ControlEnded (refuse ("unreadable Rex message: " <> e))))
-                Right msg -> atomically (writeTQueue inbox (ServerSaid msg)) >> reader
+                Left e -> tell (ControlEnded (refuse ("unreadable Rex message: " <> e)))
+                Right msg -> tell (ServerSaid msg) >> reader
             GotBinary _ -> reader
-            other -> atomically (writeTQueue inbox (ControlEnded (ended other)))
-        closePanes = readTVarIO panes >>= mapM_ (cancel . (.thread))
+            other -> tell (ControlEnded (ended other))
+        -- The reader says for itself why the connection ended; an end it
+        -- did not see coming is said for it.
+        readerEnded = \case
+            Died why -> tell (ControlEnded (refuse ("reading the Rex server's messages failed: " <> why)))
+            Returned -> pure ()
+            Cancelled -> pure ()
         keys st = do
             bs <- B.hGetSome stdin 4096
             if B.null bs then pure Detached else case detachKeys st bs of
@@ -401,10 +401,10 @@ showSession server dialect control session0 effects0 early = do
     withRawMode $
         bracket_ (B.hPut stdout (enterAltScreen dialect)) (B.hPut stdout (leaveAltScreen dialect)) $
         bracket (installHandler sigWinch onWinch Nothing)
-                (\old -> installHandler sigWinch old Nothing) $ \_ ->
-        withAsync reader $ \_ ->
+                (\old -> installHandler sigWinch old Nothing) $ \_ -> do
+            _ <- forkIn scope readerEnded reader
             either id (either id id) <$>
-                race ((mapM_ perform effects0 >> follow session0) `finally` closePanes)
+                race (mapM_ perform effects0 >> follow session0)
                     (race (keys AwaitingKey) (draw Nothing 0))
 
 -- | The frame for the session as it stands, and where the cursor shows.
@@ -427,114 +427,81 @@ currentFrame statusMemo sz shown panes = do
         Nothing -> pure (blankFrame sz, Nothing)
         Just win -> do
             contents <- forM (shownBlocks win) $ \b -> do
-                state <- maybe (pure PaneOpening) paneShown (Map.lookup b.blockId mirrored)
-                pure (maybe [] (\c -> [(b.blockId, c)]) (paneContent b state))
+                content <- case Map.lookup b.blockId mirrored of
+                    Nothing -> pure (paneContent b ViewNothing Nothing)
+                    Just pane -> do
+                        (life, emu) <- atomically ((,) <$> readTVar pane.life <*> readTVar pane.terminal)
+                        screen <- forM emu $ \e -> do
+                            scr <- Emu.snapshot e
+                            pure (scr.cells, if scr.cursorVisible then Just scr.cursor else Nothing)
+                        pure (paneContent b (paneView life) screen)
+                pure (maybe [] (\c -> [(b.blockId, c)]) content)
             pure (rexFrame sz status win (Map.fromList (concat contents)))
 
--- | A pane's terminal now.
-paneShown :: MirroredPane -> IO PaneShown
-paneShown pane = readTVarIO pane.live >>= \case
-    Opening -> pure PaneOpening
-    Failed why -> pure (PaneFailed why)
-    Live emu theme program -> do
-        scr <- Emu.snapshot emu
-        pure (PaneScreen scr.cells
-            (if scr.cursorVisible then Just scr.cursor else Nothing) theme program)
-
--- | How a pane's stream left off.
-data StreamFate
-    = PaneClosed  -- ^ nothing more will come of the pane
-    | Reopen      -- ^ a new stream can be asked for
-
--- | Start mirroring a pane's terminal. The pane waits for a ticket, opens
--- the stream it is for and follows it; it calls the first action whenever
--- what it shows has changed, and the second, with its ticket slot, when it
--- needs another ticket, which it does when a stream that had begun is cut
--- short. A stream that cannot begin, or cannot be followed, leaves the
--- pane saying why.
-openPane :: Server -> IO () -> (TicketSlot -> IO ()) -> BlockId -> IO MirroredPane
-openPane server touch askAgain bid = do
-    live <- newTVarIO Opening
-    ticket <- newEmptyTMVarIO
-    let failed why = atomically (writeTVar live (Failed why)) >> touch
-        streams = atomically (takeTMVar ticket) >>= \case
-            Left why -> failed ("data.connect: " <> why)
-            Right (n, t) -> mirrorStream server touch bid live n t >>= \case
-                Left why -> failed why
-                Right PaneClosed -> pure ()
-                Right Reopen -> askAgain ticket >> streams
-    thread <- async (handle (\(e :: IOException) -> failed (T.pack (displayException e))) streams)
-    pure MirroredPane { thread, live, ticket }
-
--- | Open a pane's stream with a ticket and follow it to its end, keeping
--- the pane's terminal as the stream leaves it. The number is that of the
--- request the ticket answered, which names the stream's record. 'Left'
--- says why the pane cannot be mirrored.
+-- | Run one stream of a pane's terminal: open a data connection with a
+-- ticket, mirror what comes into a terminal of its own, and say each
+-- thing that happens to the pane. It decides nothing: it returns when the
+-- connection has ended or cannot be followed, having said which. The
+-- first action is called whenever the terminal has changed. The number is
+-- that of the request the ticket answered, which names the stream's
+-- record.
 mirrorStream
-    :: Server -> IO () -> BlockId -> TVar PaneLive -> Int -> Ticket -> IO (Either Text StreamFate)
-mirrorStream server touch bid live n t =
+    :: Server -> IO () -> (PaneEvent -> IO ()) -> TVar (Maybe Emulator) -> BlockId -> Int -> Ticket
+    -> IO ()
+mirrorStream server touch say terminal bid n ticket =
     withLog server.logDir (name <> ".bin") $ \bytes ->
     withLog server.logDir (name <> ".jsonl") $ \events ->
-    fmap join . withConnection server.path "/api/data" "rex.data.terminal.v1" $ \stream -> do
+    (>>= either (say . HandshakeBroken) pure) .
+    withConnection server.path "/api/data" "rex.data.terminal.v1" $ \stream -> do
         let note = events . streamLine
             recv = recvMessage stream >>= \r -> r <$ case r of
                 GotBinary bs -> bytes bs >> note (StreamMessage (B.length bs))
                 PeerClosed c -> note (StreamClosed c)
                 ConnectionLost -> note StreamLost
                 _ -> pure ()
-        sendBinary stream (encodeHello t)
+            -- The next bytes of the stream, or how the connection ended.
+            more = recv >>= \case
+                GotBinary bs | B.null bs -> more
+                             | otherwise -> pure (Right bs)
+                GotText _ -> more
+                PeerClosed c -> pure (Left (ClosedByServer c))
+                ConnectionLost -> pure (Left Lost)
+                FramingBroken why -> pure (Left (Garbled why))
+        sendBinary stream (encodeHello ticket)
         recvMessage stream >>= \case
             GotBinary reply -> case decodeHandshakeReply reply of
-                Left e -> pure (Left e)
-                Right (DataReject why) -> pure (Left (rejectText why))
+                Left e -> say (HandshakeBroken e)
+                Right (DataReject why) -> say (Refused why)
                 Right (DataWelcome nonce) -> do
+                    say Welcomed
                     note (StreamOpened bid nonce)
                     end <- newIORef Nothing
-                    let chunk = recv >>= \case
-                            GotBinary bs | B.null bs -> chunk
-                                         | otherwise -> pure bs
-                            GotText _ -> chunk
-                            other -> B.empty <$ writeIORef end (Just other)
+                    let -- Once the stream has ended it is not read again.
+                        chunk = readIORef end >>= \case
+                            Just _ -> pure B.empty
+                            Nothing -> more >>= \case
+                                Right bs -> pure bs
+                                Left how -> B.empty <$ writeIORef end (Just how)
                         follow emu carry bs = mirrorChunk nonce emu carry bs >>= \case
-                            Left why -> pure (Left why)
+                            Left why -> say (Unfollowable why)
                             Right (carry', news) -> do
-                                atomically (modifyTVar' live (\l -> foldl told l news))
+                                mapM_ (say . News) news
                                 touch
-                                next emu carry'
-                        next emu carry = recv >>= \case
-                            GotBinary bs -> follow emu carry bs
-                            GotText _ -> next emu carry
-                            other -> pure (streamFate other)
+                                more >>= either (say . ConnectionEnded) (follow emu carry')
                     Emu.fromSnapshot historyLimit chunk >>= \case
                         Right (emu, leftover) -> do
-                            atomically (writeTVar live (Live emu Nothing Running))
+                            atomically (writeTVar terminal (Just emu))
+                            say SnapshotCame
                             follow emu noCarry leftover
-                        Left e -> readIORef end >>= \ended' -> pure $ case streamFate <$> ended' of
-                            Nothing -> Left e
-                            Just (Right PaneClosed) -> Right PaneClosed
-                            Just (Right Reopen) -> Left "the pane's stream ended before its snapshot came"
-                            Just (Left why) -> Left why
-            GotText _ -> pure (Left "the Rex server answered the data handshake with text")
-            PeerClosed c -> pure (streamFate (PeerClosed c))
-            _ -> pure (Left "the pane's data connection was lost during its handshake")
+                        Left e -> readIORef end >>= say . maybe (SnapshotUndecodable e) ConnectionEnded
+            GotText _ -> say (HandshakeBroken "the Rex server answered the data handshake with text")
+            PeerClosed c -> say (ConnectionEnded (ClosedByServer c))
+            ConnectionLost -> say (ConnectionEnded Lost)
+            FramingBroken why -> say (ConnectionEnded (Garbled why))
   where
     name = "stream-" <> show n
     -- tmux's default @history-limit@.
     historyLimit = 2000
-    told l news = case (l, news) of
-        (Live emu _ program, NewTheme theme) -> Live emu (Just theme) program
-        (Live emu theme _, ProgramExited code) -> Live emu theme (Gone code)
-        _ -> l
-
--- | What the end of a pane's data connection means for the pane.
-streamFate :: Received -> Either Text StreamFate
-streamFate = \case
-    PeerClosed c -> case streamEnd c of
-        PaneGone -> Right PaneClosed
-        StreamStale -> Right Reopen
-        StreamBroken why -> Left why
-    FramingBroken why -> Left why
-    _ -> Right Reopen
 
 -- | Where the detach chord stands.
 data DetachKeys

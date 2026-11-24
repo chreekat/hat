@@ -52,6 +52,7 @@ followed msgs = go Nothing [] [] [ m | (ServerToClient, v) <- msgs, Right m <- [
     asked effects = concatMap (\case
         FetchView -> [AskedView]
         OpenStream b -> [AskedStream b]
+        ListSessions -> []
         CloseStream _ -> []) effects
     go Nothing held acc = \case
         [] -> Left "the transcript holds no attach"

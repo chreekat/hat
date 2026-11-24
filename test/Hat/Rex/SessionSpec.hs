@@ -5,7 +5,6 @@ import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Test.Hspec
 
-import Hat.Rex.Conn (Close (..))
 import Hat.Rex.Control
 import Hat.Rex.Session
 import Hat.Rex.View
@@ -156,6 +155,24 @@ spec = do
                       in w { layers = w.layers <> w.layers } ]))
                 `shouldBe` [OpenStream (BlockId "c")]
 
+    describe "a view that cannot be fetched" $ do
+        let failing = next (viewFailed "session not found" (next (applyEvent 11 (changed 4) (follow start))))
+
+        it "has the server asked which sessions it has" $
+            effects (viewFailed "session not found" (follow start)) `shouldBe` [ListSessions]
+
+        it "is the session's end when the session is no longer among them" $
+            applySessions (Right [entry "session:2" "x"]) failing `shouldBe` SessionOver
+
+        it "is an error when the session is still there, or the server will not say" $ do
+            applySessions (Right [entry "session:2" "x", entry "session:1" "main"]) failing
+                `shouldBe` SessionBroken "session.view: session not found"
+            applySessions (Left "no") failing
+                `shouldBe` SessionBroken "session.view: session not found"
+
+        it "is the session's end when its destruction is told first" $
+            applyEvent 12 (SessionDestroyed sid) failing `shouldBe` SessionOver
+
     describe "a dropped event" $ do
         let dropped = EventDropped . Just
 
@@ -195,22 +212,3 @@ spec = do
             applyEvent 11 (SessionDestroyed sid) (follow start) `shouldBe` SessionOver
             effects (applyEvent 11 (SessionDestroyed (SessionId "session:2")) (follow start))
                 `shouldBe` []
-
-    describe "the end of a pane's stream" $ do
-        it "is the pane's end for a closed block or a finished stream" $ do
-            streamEnd Close { code = 4000, reason = "block closed" } `shouldBe` PaneGone
-            streamEnd Close { code = 1000, reason = "" } `shouldBe` PaneGone
-
-        it "leaves a new stream to be asked for when the server says to reconnect" $ do
-            streamEnd Close { code = 1013, reason = "data reconnect required" } `shouldBe` StreamStale
-            streamEnd Close { code = 1001, reason = "keepalive timeout" } `shouldBe` StreamStale
-
-        it "is a failure with the server's reason for any other close" $ do
-            streamEnd Close { code = 1011, reason = "data provider failed" }
-                `shouldBe` StreamBroken "the pane's stream closed: data provider failed (status 1011)"
-            streamEnd Close { code = 1001, reason = "data provider canceled" }
-                `shouldBe` StreamBroken "the pane's stream closed: data provider canceled (status 1001)"
-            streamEnd Close { code = 1013, reason = "data handshake rejected" }
-                `shouldBe` StreamBroken "the pane's stream closed: data handshake rejected (status 1013)"
-            streamEnd Close { code = 1008, reason = "data provider unavailable" }
-                `shouldBe` StreamBroken "the pane's stream closed: data provider unavailable (status 1008)"

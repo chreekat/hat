@@ -9,6 +9,7 @@ import Hat.Client.Rex
 import Hat.Client.RexArgs
 import Hat.Geometry (Pos (..))
 import Hat.Rex.Compose (PaneContent (..), TerminalContent (..))
+import Hat.Rex.Pane (PaneView (..))
 import Hat.Rex.Stream (Theme (..))
 import Hat.Rex.View (Block (..), BlockId (..), terminalCreator)
 import Hat.Term.Cell qualified as Cell
@@ -68,41 +69,37 @@ spec = do
             cell fg bg = Cell.glyphCell 'x' Cell.defaultStyle { Cell.fg = fg, Cell.bg = bg }
             cells = V.fromList [V.fromList [cell Cell.DefaultColor Cell.DefaultColor, cell (Cell.Indexed 1) (Cell.Indexed 4)]]
             at = Just Pos { row = 0, col = 1 }
-            cellsOf = \case
-                Just (Terminal c) -> Just c.cells
-                _ -> Nothing
-            footerOf shown = case paneContent terminal shown of
-                Just (Terminal c) -> c.footer
-                _ -> Nothing
+            screen = Just (cells, at)
 
-        it "is its terminal's screen and cursor" $
-            paneContent terminal (PaneScreen cells at Nothing Running)
+        it "is its terminal's screen and cursor, with the line its life gives its last row" $ do
+            paneContent terminal (ViewTerminal Nothing Nothing) screen
                 `shouldBe` Just (Terminal TerminalContent { cells, cursor = at, footer = Nothing })
+            paneContent terminal (ViewTerminal Nothing (Just "Pane is dead")) screen
+                `shouldBe` Just (Terminal TerminalContent { cells, cursor = at, footer = Just "Pane is dead" })
 
-        it "is nothing before the terminal's snapshot has come" $
-            paneContent terminal PaneOpening `shouldBe` Nothing
+        it "is nothing before the terminal has anything to draw" $ do
+            paneContent terminal ViewNothing Nothing `shouldBe` Nothing
+            paneContent terminal (ViewTerminal Nothing Nothing) Nothing `shouldBe` Nothing
 
         it "is drawn in the default colours and palette the stream set" $ do
             let theme = Theme
                     { foreground = Cell.RGB 1 2 3, background = Cell.DefaultColor
                     , palette = Map.fromList [(1, Cell.RGB 9 9 9)] }
-            cellsOf (paneContent terminal (PaneScreen cells Nothing (Just theme) Running))
-                `shouldBe` Just (V.fromList [V.fromList
-                    [ cell (Cell.RGB 1 2 3) Cell.DefaultColor
-                    , cell (Cell.RGB 9 9 9) (Cell.Indexed 4) ]])
+            paneContent terminal (ViewTerminal (Just theme) Nothing) screen
+                `shouldBe` Just (Terminal TerminalContent
+                    { cells = V.fromList [V.fromList
+                        [ cell (Cell.RGB 1 2 3) Cell.DefaultColor
+                        , cell (Cell.RGB 9 9 9) (Cell.Indexed 4) ]]
+                    , cursor = at, footer = Nothing })
 
-        it "says, as tmux does of a dead pane, that the terminal's program is gone" $ do
-            footerOf (PaneScreen cells at Nothing (Gone (Just 3))) `shouldBe` Just "Pane is dead (status 3)"
-            footerOf (PaneScreen cells at Nothing (Gone Nothing)) `shouldBe` Just "Pane is dead"
-
-        it "says why a terminal cannot be mirrored" $
-            paneContent terminal (PaneFailed "the pane's stream is not available")
+        it "is the words its life rests on, when it has no terminal to show" $
+            paneContent terminal (ViewNotice "the pane's stream is not available") screen
                 `shouldBe` Just (Notice "the pane's stream is not available")
 
         it "says of a block that is no terminal what made it" $ do
-            paneContent terminal { creatorName = Just "com.superlogical.tunnel" } PaneOpening
+            paneContent terminal { creatorName = Just "com.superlogical.tunnel" } ViewNothing Nothing
                 `shouldBe` Just (Notice "not a terminal: com.superlogical.tunnel")
-            paneContent terminal { creatorName = Nothing } PaneOpening
+            paneContent terminal { creatorName = Nothing } ViewNothing Nothing
                 `shouldBe` Just (Notice "not a terminal: a block with no creator named")
 
     describe "detach keys" $ do

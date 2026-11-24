@@ -18,9 +18,8 @@ module Hat.Rex.Session
     , attached
     , applyEvent
     , applyView
-      -- * A pane's stream
-    , StreamEnd (..)
-    , streamEnd
+    , viewFailed
+    , applySessions
     ) where
 
 import Data.List (find, nub, (\\))
@@ -29,9 +28,7 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (listToMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
-import Data.Text qualified as T
 
-import Hat.Rex.Conn (Close (..))
 import Hat.Rex.Control
 import Hat.Rex.View
 
@@ -59,6 +56,9 @@ data Session = Session
         -- ^ the place of the last event about the session that the server
         -- dropped; 0 when it dropped none
     , fetch :: Fetch
+    , unfetched :: Maybe Text
+        -- ^ why the view could not be fetched, while it is being found
+        -- out whether the session is still there
     , mirrored :: [BlockId]  -- ^ the panes whose streams are asked for
     }
     deriving (Eq, Show)
@@ -74,13 +74,17 @@ followedSession s = s.sessionId
 heldView :: Session -> View
 heldView s = s.view
 
--- | The titles the session's terminals have told of.
+-- | The titles the terminals in the session's view have told of.
 paneTitles :: Session -> Map BlockId Text
-paneTitles s = s.titles
+paneTitles s = Map.restrictKeys s.titles (viewBlocks s.view)
+
+viewBlocks :: View -> Set.Set BlockId
+viewBlocks v = Set.fromList [ b.blockId | w <- v.windows, l <- w.layers, b <- l.blocks ]
 
 -- | Something for the client to do.
 data Effect
     = FetchView             -- ^ ask for the session's view
+    | ListSessions          -- ^ ask which sessions the server has
     | OpenStream BlockId    -- ^ start mirroring a pane's terminal
     | CloseStream BlockId   -- ^ stop mirroring it
     deriving (Eq, Show)
@@ -102,7 +106,7 @@ attached sid at view = case (view.activeWindow, activeWindowOf view) of
     (Just _, Just _) -> Right (streams Session
         { sessionId = sid, view, titles = Map.empty
         , covered = at, heard = view.revision, droppedAt = 0
-        , fetch = Settled, mirrored = [] })
+        , fetch = Settled, unfetched = Nothing, mirrored = [] })
 
 -- | Take an event, with its place among the connection's events. One the
 -- view already takes into account changes nothing, and neither does one
@@ -137,11 +141,27 @@ applyView at view s = case (held.view.activeWindow, activeWindowOf held.view) of
     held = s
         { view = if newer then view else s.view
         , titles = if newer
-            then Map.withoutKeys s.titles (blocksOf s.view `Set.difference` blocksOf view)
+            then Map.withoutKeys s.titles (viewBlocks s.view `Set.difference` viewBlocks view)
             else s.titles
         , covered = max s.covered at
         , fetch = Settled }
-    blocksOf v = Set.fromList [ b.blockId | w <- v.windows, l <- w.layers, b <- l.blocks ]
+
+-- | Take the failure of a view's fetch, with the server's words for it. A
+-- session that is gone cannot be viewed, and its end may not have been
+-- told yet: whether it is still there is asked before anything is made
+-- of the failure.
+viewFailed :: Text -> Session -> Step
+viewFailed why s = Step s { fetch = Settled, unfetched = Just why } [ListSessions]
+
+-- | Take the sessions the server has, or why it would not say. After a
+-- view's fetch failed, a session no longer among them is over, and one
+-- still there cannot be followed.
+applySessions :: Either Text [SessionEntry] -> Session -> Step
+applySessions listed s = case s.unfetched of
+    Nothing -> Step s []
+    Just why -> case listed of
+        Right sessions | all (\e -> e.sessionId /= s.sessionId) sessions -> SessionOver
+        _ -> SessionBroken ("session.view: " <> why)
 
 missingWindow :: Text
 missingWindow = "the session's active window is not in its view"
@@ -165,20 +185,3 @@ streams s =
         [ b.blockId
         | Just w <- [activeWindowOf s.view], b <- shownBlocks w
         , b.creatorName == Just terminalCreator ]
-
--- | What the close of a pane's data connection means.
-data StreamEnd
-    = PaneGone           -- ^ the pane closed, or its stream ended for good
-    | StreamStale        -- ^ a new stream of the pane can be asked for
-    | StreamBroken Text  -- ^ why the pane cannot be mirrored, for the user
-    deriving (Eq, Show)
-
-streamEnd :: Close -> StreamEnd
-streamEnd c = case (c.code, c.reason) of
-    (4000, _) -> PaneGone
-    (1000, _) -> PaneGone
-    (1001, "keepalive timeout") -> StreamStale
-    (1013, reason) | reason /= "data handshake rejected" -> StreamStale
-    (code, reason) -> StreamBroken $ "the pane's stream closed: "
-        <> (if T.null reason then "" else reason <> " ")
-        <> "(status " <> T.pack (show code) <> ")"
