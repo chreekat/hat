@@ -87,10 +87,8 @@ module Hat.Term.Emulator
     , cursorPendingWrap
     ) where
 
-import Control.Concurrent.Async (asyncWithUnmask, wait, waitSTM)
 import Control.Concurrent.MVar
-import Control.Concurrent.STM
-import Control.Exception (bracket, evaluate, finally, mask, onException, uninterruptibleMask_)
+import Control.Exception (bracket, evaluate, finally)
 import Control.Monad (filterM, forM, unless, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
@@ -117,6 +115,7 @@ import System.Mem.Weak (Weak)
 
 import Hat.Geometry
 import Hat.Intern (shareVals)
+import Hat.Supply (supplied)
 import Hat.Term.Cell
 import Hat.Term.Emulator.History
 import Hat.Term.Emulator.Types
@@ -293,19 +292,12 @@ freshState = EmulatorState
 -- starts fresh: a snapshot carries none of it.
 fromSnapshot :: Int -> IO ByteString -> IO (Either Text (Emulator, ByteString))
 fromSnapshot limit nextChunk = do
-    wanted <- newEmptyTMVarIO     -- the decoder is out of bytes
-    supplied <- newEmptyTMVarIO   -- its next chunk
-    abandoned <- newTVarIO False
     pending <- newIORef B.empty   -- supplied, not yet handed to the decoder
     handed <- newIORef (0 :: Int)
-    -- Runs inside the decoder's foreign call, so it waits only in STM: the
-    -- stream itself is read by the calling thread, which stays cancellable.
-    let reader _ buf cap outRead = do
+    -- Runs inside the decoder's foreign call.
+    let reader pull _ buf cap outRead = do
             have <- readIORef pending
-            chunk <- if not (B.null have) then pure (Just have) else do
-                atomically (putTMVar wanted ())
-                atomically $ (Just <$> takeTMVar supplied)
-                    `orElse` (readTVar abandoned >>= check >> pure Nothing)
+            chunk <- if B.null have then pull else pure (Just have)
             case chunk of
                 Nothing -> pure 0
                 Just c -> do
@@ -315,32 +307,12 @@ fromSnapshot limit nextChunk = do
                     writeIORef pending later
                     modifyIORef' handed (+ B.length now)
                     pure 1
-        decode = bracket (wrapReader reader) freeHaskellFunPtr $ \fn ->
+        decode pull = bracket (wrapReader (reader pull)) freeHaskellFunPtr $ \fn ->
             alloca $ \consumedP -> do
                 t <- c_decode fn nullPtr consumedP
                 (t,) . fromIntegral <$> (if t == nullPtr then pure 0 else peek consumedP)
-        -- Supply chunks until the decoder is done, keeping what was supplied.
-        serve worker chunks = do
-            next <- atomically $
-                (Left <$> waitSTM worker) `orElse` (Right <$> takeTMVar wanted)
-            case next of
-                Left done -> pure (done, reverse chunks)
-                Right () -> do
-                    c <- nextChunk
-                    atomically (putTMVar supplied c)
-                    serve worker (c : chunks)
-        -- Not to be interrupted: the decoder, told to give up, ends at its
-        -- next read, and what it made by then has no other owner.
-        giveUp worker = uninterruptibleMask_ $ do
-            atomically (writeTVar abandoned True)
-            (t, _) <- wait worker
-            unless (t == nullPtr) (c_free t)
-    -- Masked from the decoder's start to the terminal's wrapping, but for
-    -- the serving: however this thread is stopped, the decoder is told to
-    -- give up and what it made is freed.
-    mask $ \restore -> do
-        worker <- asyncWithUnmask (\unmask -> unmask decode)
-        ((t, consumed), chunks) <- restore (serve worker []) `onException` giveUp worker
+        discard (t, _) = unless (t == nullPtr) (c_free t)
+    supplied nextChunk decode discard $ \(t, consumed) chunks -> do
         given <- readIORef handed
         if | t == nullPtr && any B.null chunks ->
                pure (Left "the terminal stream ended inside its snapshot")

@@ -120,6 +120,7 @@ library
         Hat.Rex.Stream
         Hat.Rex.View
         Hat.Scope
+        Hat.Supply
         Hat.Server
         Hat.Server.Alerts
         Hat.Server.ArgNumber
@@ -373,6 +374,7 @@ test-suite hat-test
         Hat.PtyDriver
         Hat.RtsSpec
         Hat.ScopeSpec
+        Hat.SupplySpec
         Hat.Rex.ComposeSpec
         Hat.Rex.ConnSpec
         Hat.Rex.AttachSpec
