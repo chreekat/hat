@@ -1,7 +1,9 @@
 module Hat.Rex.PaneSpec (spec) where
 
-import Data.List (mapAccumL)
+import Data.List (isPrefixOf, mapAccumL)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Text (Text)
+import Data.Text qualified as T
 import Test.Hspec
 import Test.Hspec.QuickCheck (prop)
 import Test.QuickCheck
@@ -48,7 +50,7 @@ mirroring = [TicketCame (RequestNo 3) ticket, Welcomed, SnapshotCame]
 cutShort :: [PaneEvent]
 cutShort = mirroring <> [ConnectionEnded Lost, ThreadEnded Returned]
 
--- | Any events at all, in any order.
+-- | Any events at all, in any order: what cannot happen among them.
 newtype Events = Events [PaneEvent]
     deriving (Show)
 
@@ -61,18 +63,233 @@ instance Arbitrary Events where
         , (1, pure (HandshakeBroken "no connection"))
         , (4, pure SnapshotCame)
         , (1, pure (SnapshotUndecodable "bad"))
-        , (1, News <$> elements [ProgramExited (Just 1), ProgramExited Nothing])
+        , (1, News <$> genNews)
         , (1, pure (Unfollowable "bad message"))
-        , (4, ConnectionEnded <$> oneof
-            [ pure Lost, pure (Garbled "bad frame")
-            , (\(code, reason) -> ClosedByServer Close { code, reason }) <$> elements
-                [ (4000, "block closed"), (1000, ""), (1013, "data reconnect required")
-                , (1001, "keepalive timeout"), (1011, "data provider failed") ] ])
+        , (4, ConnectionEnded <$> genEnd)
         , (5, ThreadEnded <$> elements [Returned, Died "boom", Stopped])
         , (2, Settled . StreamNo <$> choose (0, 8))
         , (5, RetryDue . StreamNo <$> choose (0, 8))
+        , (2, DeadlineDue . StreamNo <$> choose (0, 8) <*> elements [ForTicket, ForWelcome, ForSnapshot])
         , (1, pure Unshown) ])
     shrink (Events es) = Events <$> shrinkList (const []) es
+
+genNews :: Gen PaneNews
+genNews = elements [ProgramExited (Just 1), ProgramExited Nothing]
+
+-- | An end that leaves a stream that had begun to be asked for again.
+genCut :: Gen ConnectionEnd
+genCut = elements
+    [ Lost
+    , ClosedByServer Close { code = 1013, reason = "data reconnect required" }
+    , ClosedByServer Close { code = 1001, reason = "keepalive timeout" } ]
+
+genEnd :: Gen ConnectionEnd
+genEnd = frequency
+    [ (3, genCut)
+    , (2, elements
+        [ Garbled "bad frame"
+        , ClosedByServer Close { code = 4000, reason = "block closed" }
+        , ClosedByServer Close { code = 1000, reason = "" }
+        , ClosedByServer Close { code = 1011, reason = "data provider failed" } ]) ]
+
+-- | How the server answers a @data.connect@.
+data Answer = Given | Denied | Unanswered
+    deriving (Show)
+
+-- | What a stream's thread says, in turn, and how it then ends: every
+-- thread says only what the one in "Hat.Client.Rex" can, in its order.
+data Story = Story [PaneEvent] StoryEnd
+    deriving (Show)
+
+data StoryEnd
+    = Ends ThreadEnd
+    | Hangs  -- ^ the thread says no more and does not end, unless stopped
+    deriving (Show)
+
+-- | What happens next to a pane.
+data Move
+    = Advance
+        -- ^ what the pane waits on comes: the answer to its
+        -- @data.connect@, the next thing its stream's thread says or
+        -- that thread's end, or the end of its wait to ask again
+    | Last      -- ^ the stream mirrored has gone on for its settling wait
+    | Fire Int  -- ^ one of the waits asked for and not yet over is over
+    | Unshow
+    deriving (Show)
+
+-- | A world for a pane to live in: the answer each @data.connect@ gets,
+-- the story of each stream started, and what happens when. A pane driven
+-- by one is told only what its own effects make possible.
+data Script = Script [Answer] [Story] [Move]
+    deriving (Show)
+
+instance Arbitrary Script where
+    arbitrary = frequency [(3, script mixed), (2, script cutting), (1, script stalling)]
+      where
+        script (answer, story, move) = sized $ \n -> Script
+            <$> vectorOf (2 + n `div` 4) answer
+            <*> vectorOf (2 + n `div` 4) story
+            <*> vectorOf (4 * n) move
+        mixed =
+            ( frequency [(8, pure Given), (1, pure Denied), (1, pure Unanswered)]
+            , genStory
+            , frequency [(16, pure Advance), (2, pure Last), (2, Fire <$> choose (0, 20)), (1, pure Unshow)] )
+        -- A server that goes on cutting its streams short.
+        cutting =
+            ( pure Given
+            , (`Story` Ends Returned) <$> oneof
+                [ (\end -> [Welcomed, SnapshotCame, ConnectionEnded end]) <$> genCut
+                , pure [Refused AlreadyConnected] ]
+            , frequency [(40, pure Advance), (4, pure Last), (1, Fire <$> choose (0, 20))] )
+        -- A server that goes quiet.
+        stalling =
+            ( frequency [(2, pure Given), (1, pure Unanswered)]
+            , (`Story` Hangs) <$> elements [[], [Welcomed], [Welcomed, SnapshotCame]]
+            , frequency [(3, pure Advance), (2, Fire <$> choose (0, 20))] )
+    shrink (Script answers stories moves) =
+        [ Script answers stories ms | ms <- shrinkList (const []) moves ]
+            <> [ Script answers ss moves | ss <- shrinkList shrinkStory stories ]
+            <> [ Script as stories moves | as <- shrinkList (const []) answers ]
+      where
+        shrinkStory (Story said end) = [ Story (take n said) Hangs | n <- [0 .. length said - 1] ]
+            <> [ Story said (Ends Returned) | Hangs <- [end] ]
+
+genStory :: Gen Story
+genStory = do
+    whole <- frequency
+        [ (1, (\why -> [Refused why])
+            <$> elements [TicketInvalid, AlreadyConnected, StreamUnavailable, UnknownReason 9])
+        , (1, pure [HandshakeBroken "no connection"])
+        , (1, (\end -> [ConnectionEnded end]) <$> genEnd)
+        , (1, (\end -> [Welcomed, ConnectionEnded end]) <$> genEnd)
+        , (1, pure [Welcomed, SnapshotUndecodable "bad"])
+        , (8, do
+            news <- listOf (News <$> genNews)
+            end <- frequency [(6, ConnectionEnded <$> genEnd), (1, pure (Unfollowable "bad message"))]
+            pure ([Welcomed, SnapshotCame] <> news <> [end])) ]
+    frequency
+        [ (8, pure (Story whole (Ends Returned)))
+        -- A thread that says nothing of its connection's end.
+        , (2, Story <$> (take <$> choose (0, length whole - 1) <*> pure whole)
+            <*> elements [Ends (Died "boom"), Ends Returned, Hangs]) ]
+
+-- | A pane and the world about it.
+data World = World
+    { pane :: PaneState
+    , asked :: Maybe Answer
+        -- ^ how the @data.connect@ under way will be answered
+    , thread :: Maybe (StreamNo, [PaneEvent], StoryEnd)
+        -- ^ the stream whose thread runs, with what it has yet to say
+    , mirrors :: Bool
+        -- ^ whether that thread has given its snapshot and said nothing
+        -- of its end
+    , waits :: [PaneEvent]  -- ^ the ends of the waits asked for and not yet over
+    , asks :: Int           -- ^ how many times @data.connect@ has been asked
+    , awaits :: Maybe (StreamNo, Wait)
+        -- ^ what the pane waits for with nothing to show, of which stream
+    , answers :: [Answer]
+    , stories :: [Story]
+    }
+
+-- | One thing that happened to a driven pane.
+data Stepped = Stepped
+    { before :: PaneState
+    , event :: PaneEvent
+    , effects :: [PaneEffect]
+    , after :: World
+    , lasted :: Bool
+        -- ^ whether this was the end of a stream's settling wait, the
+        -- stream still mirroring
+    , overlapped :: Bool  -- ^ whether a stream was started while one's thread ran
+    , stale :: Bool
+        -- ^ whether this was the end of a wait for what was already past
+    }
+
+-- | Live a script from a pane's opening.
+drive :: Script -> [Stepped]
+drive (Script answers0 stories0 moves) = go world0 moves
+  where
+    (world0, _) = enact (snd opened) World
+        { pane = fst opened, asked = Nothing, thread = Nothing, mirrors = False, waits = []
+        , asks = 0, awaits = Nothing
+        , answers = answers0, stories = stories0 }
+    go w = \case
+        [] -> []
+        m : rest -> case happening m w of
+            Nothing -> go w rest
+            Just (event, lasted, heard) ->
+                let (pane, effects) = step heard.pane event
+                    (world, overlapped) = enact effects heard { pane }
+                    stale = case event of
+                        Settled _ -> not lasted
+                        DeadlineDue k wait -> w.awaits /= Just (k, wait)
+                        _ -> False
+                in Stepped { before = w.pane, event, effects, after = world, lasted, overlapped, stale }
+                    : go world rest
+    -- What a move makes happen, whether a stream has lasted by it, and the
+    -- world with it told.
+    happening m w = case m of
+        Unshow -> Just (Unshown, False, w)
+        Last -> case break settles w.waits of
+            (earlier, event : later) -> Just (event, True, w { waits = earlier <> later })
+            _ -> Nothing
+        Fire i -> case splitAt (i `mod` max 1 (length w.waits)) w.waits of
+            (earlier, event : later) -> Just (event, settles event, w { waits = earlier <> later })
+            _ -> Nothing
+        Advance -> case (w.asked, w.thread) of
+            (Just Given, _) -> Just
+                ( TicketCame (RequestNo 3) ticket, False
+                , w { asked = Nothing, awaits = fmap (ForWelcome <$) w.awaits } )
+            (Just Denied, _) -> Just (TicketRefused "no", False, w { asked = Nothing, awaits = Nothing })
+            (Just Unanswered, _) -> Nothing
+            (Nothing, Just (k, event : later, end)) -> Just
+                ( event, False
+                , w { thread = Just (k, later, end)
+                    , mirrors = case event of
+                        SnapshotCame -> True
+                        News _ -> w.mirrors
+                        _ -> False
+                    , awaits = case event of
+                        Welcomed -> Just (k, ForSnapshot)
+                        _ -> Nothing } )
+            (Nothing, Just (_, [], Ends end)) ->
+                Just (ThreadEnded end, False, w { thread = Nothing, mirrors = False, awaits = Nothing })
+            (Nothing, Just (_, [], Hangs)) -> Nothing
+            (Nothing, Nothing) -> case break retries w.waits of
+                (earlier, event : later) -> Just (event, False, w { waits = earlier <> later })
+                _ -> Nothing
+      where
+        settles = \case
+            Settled k -> w.mirrors && fmap (\(n, _, _) -> n) w.thread == Just k
+            _ -> False
+        retries = \case
+            RetryDue _ -> True
+            _ -> False
+    -- The world once a pane's effects are carried out, and whether one
+    -- started a stream beside a running one.
+    enact effects w = foldl (\(v, overlapped) -> \case
+        AskTicket ->
+            ( v { asked = Just (headOr Unanswered v.answers), answers = drop 1 v.answers
+                , asks = v.asks + 1, awaits = Just (StreamNo (v.asks + 1), ForTicket) }
+            , overlapped )
+        StartStream k _ _ ->
+            let Story said end = headOr (Story [] Hangs) v.stories
+            in (v { thread = Just (k, said, end), mirrors = False, stories = drop 1 v.stories }
+               , overlapped || isJust v.thread)
+        -- A thread stopped may have said one thing more before it knew.
+        StopStream ->
+            ( v { thread = (\(k, said, _) -> (k, take 1 said, Ends Stopped)) <$> v.thread, mirrors = False
+                , awaits = Nothing }
+            , overlapped )
+        SettleAfter k _ -> (v { waits = v.waits <> [Settled k] }, overlapped)
+        RetryAfter k _ -> (v { waits = v.waits <> [RetryDue k] }, overlapped)
+        DeadlineAfter k wait _ -> (v { waits = v.waits <> [DeadlineDue k wait] }, overlapped))
+        (w, False) effects
+    headOr d = fromMaybe d . listToMaybe
+
+-- | The events of a driven pane's life, for a failure's report.
+told :: [Stepped] -> Property -> Property
+told steps = counterexample (unlines (map (show . (.event)) steps))
 
 spec :: Spec
 spec = describe "Rex pane" $ do
@@ -196,6 +413,11 @@ spec = describe "Rex pane" $ do
                     , ConnectionEnded Lost, ThreadEnded Returned]
             lastEffects lasted `shouldBe` [RetryAfter (StreamNo 2) (Micros 100_000)]
 
+        it "counts on when the stream that lasted was an earlier one" $ do
+            let stale = cutShort <> [RetryDue (StreamNo 1), TicketCame (RequestNo 4) ticket, Welcomed, SnapshotCame
+                    , Settled (StreamNo 1), ConnectionEnded Lost, ThreadEnded Returned]
+            lastEffects stale `shouldBe` [RetryAfter (StreamNo 2) (Micros 200_000)]
+
     describe "a stream refused" $ do
         it "is asked for again when the server still holds the client's last stream of the pane" $
             effectsOf [TicketCame (RequestNo 3) ticket, Refused AlreadyConnected, ThreadEnded Returned]
@@ -236,13 +458,7 @@ spec = describe "Rex pane" $ do
                 (s', effects) = mapAccumL step s post
             in phaseOf s' === Dropped .&&. concat effects === []
 
-    describe "whatever happens" $ do
-        prop "a stream is asked for again only so often in a row" $ \(Events es) ->
-            let unsettled = filter (\case
-                    Settled _ -> False
-                    _ -> True) es
-            in length [ () | AskTicket <- effectsOf unsettled ] <= length reopenDelays
-
+    describe "whatever happens, even what cannot" $ do
         prop "one stream runs at a time" $ \(Events es) ->
             let -- Whether a stream's thread runs, after each event.
                 (_, overlaps) = mapAccumL (\(s, running) e ->
@@ -257,11 +473,74 @@ spec = describe "Rex pane" $ do
 
         prop "a stream's thread that has ended leaves the pane at rest with why, or waiting to ask again" $
             \(Events es) -> conjoin
-                [ counterexample (show (e, phaseOf s', effects)) $ case phaseOf s' of
-                    Retrying _ -> not (null [ () | RetryAfter {} <- effects ])
-                    Over _ -> paneView s' /= ViewNothing && paneView s' /= ViewTerminal Nothing Nothing
-                    Failed _ -> True
-                    _ -> False
+                [ counterexample (show (e, phaseOf s', effects)) $ rested s' effects
                 | (s, e@(ThreadEnded _)) <- zip (scanl (\st ev -> fst (step st ev)) (fst opened) es) es
                 , threadRuns (phaseOf s)
                 , let (s', effects) = step s e ]
+
+    describe "in any world its effects make" $ do
+        prop "a stream is asked for again only so often in a row, each time after a longer wait" $
+            \script ->
+                let steps = drive script
+                    -- The waits asked for in a row, no stream since having lasted.
+                    (_, rows) = mapAccumL (\row step' ->
+                        let row' = (if step'.lasted then [] else row) <> [ d | RetryAfter _ d <- step'.effects ]
+                        in (row', row')) [] steps
+                    gaveUp = or
+                        [ "asking for it again did not help" `T.isSuffixOf` why
+                        | step' <- steps, Failed why <- [phaseOf step'.after.pane] ]
+                in checkCoverage . cover 5 gaveUp "asked for again as often as is allowed, then not" .
+                    cover 2 (not (null [ () | step' <- dropWhile (not . (.lasted)) steps, RetryAfter {} <- step'.effects ]))
+                        "asked for again after a stream that lasted" .
+                    told steps $ conjoin [ counterexample (show row) (row `isPrefixOf` reopenDelays) | row <- rows ]
+
+        prop "one stream runs at a time" $ \script ->
+            let steps = drive script
+            in told steps (property (not (any (.overlapped) steps)))
+
+        prop "a stream's thread that has ended leaves the pane at rest with why, or waiting to ask again" $
+            \script ->
+                let steps = drive script
+                in told steps $ conjoin
+                    [ counterexample (show (step'.event, phaseOf step'.after.pane)) $
+                        rested step'.after.pane step'.effects
+                    | step'@Stepped { event = ThreadEnded _ } <- steps, threadRuns (phaseOf step'.before) ]
+
+        prop "the end of a wait for what is already past changes nothing" $ \script ->
+            let steps = drive script
+            in checkCoverage . cover 10 (any (.stale) steps) "a wait ended late" . told steps $ conjoin
+                [ counterexample (show step'.event) $
+                    (step'.after.pane, step'.effects) === (step'.before, [])
+                | step' <- steps, step'.stale ]
+
+        prop "a pane is always owed what would move it, until it rests" $ \script ->
+            let steps = drive script
+                owed w = case phaseOf w.pane of
+                    AwaitingTicket -> waited
+                    Handshaking -> waited && runs
+                    AwaitingSnapshot -> waited && runs
+                    Mirroring -> runs
+                    Finishing _ -> ending
+                    Retrying _ -> waited
+                    Over _ -> isNothing w.thread
+                    Failed _ -> isNothing w.thread
+                    Dropped -> isNothing w.thread || ending
+                  where
+                    -- A wait not yet over whose end would move the pane.
+                    waited = any (\e -> fst (step w.pane e) /= w.pane) w.waits
+                    runs = isJust w.thread
+                    ending = case w.thread of
+                        Just (_, _, Ends _) -> True
+                        _ -> False
+                overdue = or
+                    [ " within " `T.isInfixOf` why | step' <- steps, Failed why <- [phaseOf step'.after.pane] ]
+            in checkCoverage . cover 5 overdue "a wait outlasted its deadline" . told steps $ conjoin
+                [ counterexample (show (step'.event, phaseOf step'.after.pane)) (owed step'.after)
+                | step' <- steps ]
+  where
+    -- Whether a pane rests with why, or waits to ask again.
+    rested s effects = case phaseOf s of
+        Retrying _ -> not (null [ () | RetryAfter {} <- effects ])
+        Over _ -> paneView s /= ViewNothing && paneView s /= ViewTerminal Nothing Nothing
+        Failed _ -> True
+        _ -> False
