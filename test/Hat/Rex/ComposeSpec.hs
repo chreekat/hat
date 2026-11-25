@@ -95,12 +95,20 @@ instance Arbitrary Drawn where
             <> [ Drawn sz win (Map.insert k c' contents) name titles
                | (k, c) <- Map.toList contents, c' <- lesser c ]
             <> [ Drawn sz win contents name' titles | name' <- shrinkText name ]
-            <> [ Drawn sz win contents name Map.empty | not (Map.null titles) ]
+            <> [ Drawn sz win contents name (Map.delete k titles) | k <- Map.keys titles ]
+            <> [ Drawn sz win contents name (Map.insert k t' titles)
+               | (k, t) <- Map.toList titles, t' <- shrinkText t ]
+            <> [ Drawn sz' win contents name titles
+               | sz' <- [ sz { rows = r } | r <- shrink sz.rows, r > 0 ]
+                    <> [ sz { cols = c } | c <- shrink sz.cols, c > 0 ] ]
       where
         lesser = \case
             Notice t -> Notice . printable <$> shrinkText (printed t)
             Terminal c -> [ Terminal c { cells = g } | g <- shrinkGrid c.cells ]
                 <> [ Terminal c { footer = Nothing } | Just _ <- [c.footer] ]
+                <> [ Terminal c { footer = Just (printable t) } | Just f <- [c.footer], t <- shrinkText (printed f) ]
+                <> [ Terminal c { cursor = at } | Just p <- [c.cursor], at <- Nothing : map Just (nearer p) ]
+        nearer p = [ p { row = r } | r <- shrink p.row, r >= 0 ] <> [ p { col = c } | c <- shrink p.col, c >= 0 ]
 
 -- | What is wrong with a row as a terminal would be sent it.
 faults :: V.Vector Cell.Cell -> [String]
@@ -121,7 +129,7 @@ faults row = concat
 
 spec :: Spec
 spec = describe "Rex frame" $ do
-    prop "is of the terminal's size, every wide character whole, no cell a control character" $
+    prop "is of the terminal's size, every wide character whole, no cell a control character, the cursor in it" $
         \(Drawn sz win contents name titles) ->
             let named = Window
                     { windowId = win.windowId, label = name, focusedBlock = win.focusedBlock
@@ -129,9 +137,11 @@ spec = describe "Rex frame" $ do
                 session = View
                     { revision = 1, label = name, activeWindow = Just win.windowId, windows = [named] }
                 status = statusRows (fromIntegral sz.cols) session (printable <$> titles)
-                frame = fst (rexFrame sz status win contents)
+                (frame, cursor) = rexFrame sz status win contents
+                inside p = p.row >= 0 && p.row < fromIntegral sz.rows && p.col >= 0 && p.col < fromIntegral sz.cols
             in map V.length (V.toList frame) === replicate (fromIntegral sz.rows) (fromIntegral sz.cols)
                 .&&. concatMap faults (V.toList frame) === []
+                .&&. counterexample ("the cursor at " <> show cursor) (all inside cursor)
 
     let panes = Map.fromList
             [ (BlockId "a", content ["left", "pane"] Nothing)
