@@ -47,6 +47,7 @@ import Hat.Client.RexArgs (RexTarget (..))
 import Hat.Client.Terminfo (readTermCaps)
 import Hat.Client.Tty
 import Hat.Geometry (Pos (..), Size (..))
+import Hat.Micros (Micros (..))
 import Hat.Model.Options (defaultOptions, optionArray)
 import Hat.Rex.Compose
 import Hat.Rex.Conn
@@ -198,7 +199,7 @@ attachSession control wanted = do
                 Right msg -> pure (Right msg)
             GotBinary _ -> next
             other -> pure (Left (ended other))
-        call :: Int -> Call -> (Response -> Value -> Either Text a) -> Attempt a
+        call :: RequestNo -> Call -> (Response -> Value -> Either Text a) -> Attempt a
         call n c decode = do
             sendControl control (request n c)
             let await = next >>= \case
@@ -214,9 +215,9 @@ attachSession control wanted = do
     sendControl control (hello platform)
     next `orEnd` \case
         WelcomeMessage w | Right () <- checkWelcome w ->
-            call 1 sessionList (const decodeSessionList) `orEnd` \sessions ->
+            call (RequestNo 1) sessionList (const decodeSessionList) `orEnd` \sessions ->
             pure (checked (chooseSession wanted sessions)) `orEnd` \session ->
-            call 2 (sessionAttach session.sessionId)
+            call (RequestNo 2) (sessionAttach session.sessionId)
                 (\r v -> decodeAttach v >>= attached session.sessionId r.seq)
                 `orEnd` \(followed, effects) -> do
                     events <- reverse <$> readIORef early
@@ -234,8 +235,8 @@ platform = case os of
 
 -- | The requests the attach itself makes: @session.list@ and
 -- @session.attach@.
-attachRequests :: Int
-attachRequests = 2
+attachRequests :: RequestNo
+attachRequests = RequestNo 2
 
 -- | What a pane of a window draws: a block that is no terminal says so in
 -- its place; a terminal draws as its pane's life has it, from its screen
@@ -279,7 +280,7 @@ data Inbox
 data Awaited
     = AwaitView
     | AwaitSessions
-    | AwaitTicket BlockId Int Int
+    | AwaitTicket BlockId Int RequestNo
         -- ^ for the pane of that block and opening, by the request of
         -- that number
 
@@ -306,10 +307,10 @@ showSession server dialect control session0 effects0 early = withScope $ \scope 
         sid = followedSession session0
         tell = atomically . writeTQueue inbox
         ask call expecting = do
-            n <- atomicModifyIORef' requests (\n -> (n + 1, n + 1))
+            n <- atomicModifyIORef' requests (\(RequestNo k) -> (RequestNo (k + 1), RequestNo (k + 1)))
             modifyIORef' awaited (Map.insert (requestId n) (expecting n))
             sendControl control (request n call)
-        after wait what = void (forkIn scope (\_ -> pure ()) (threadDelay wait >> what))
+        after (Micros wait) what = void (forkIn scope (\_ -> pure ()) (threadDelay wait >> what))
         -- Carry out what a pane's life calls for.
         act bid pane = \case
             AskTicket -> ask (dataConnect sid bid) (AwaitTicket bid pane.opening)
@@ -446,7 +447,7 @@ currentFrame statusMemo sz shown panes = do
 -- that of the request the ticket answered, which names the stream's
 -- record.
 mirrorStream
-    :: Server -> IO () -> (PaneEvent -> IO ()) -> TVar (Maybe Emulator) -> BlockId -> Int -> Ticket
+    :: Server -> IO () -> (PaneEvent -> IO ()) -> TVar (Maybe Emulator) -> BlockId -> RequestNo -> Ticket
     -> IO ()
 mirrorStream server touch say terminal bid n ticket =
     withLog server.logDir (name <> ".bin") $ \bytes ->
@@ -499,7 +500,7 @@ mirrorStream server touch say terminal bid n ticket =
             ConnectionLost -> say (ConnectionEnded Lost)
             FramingBroken why -> say (ConnectionEnded (Garbled why))
   where
-    name = "stream-" <> show n
+    name = "stream-" <> T.unpack (requestId n)
     -- tmux's default @history-limit@.
     historyLimit = 2000
 

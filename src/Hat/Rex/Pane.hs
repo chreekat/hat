@@ -17,6 +17,7 @@ module Hat.Rex.Pane
     , PaneEvent (..)
     , ConnectionEnd (..)
     , PaneEffect (..)
+    , StreamNo (..)
     , opened
     , step
       -- * What it decides by
@@ -34,7 +35,9 @@ module Hat.Rex.Pane
 import Data.Text (Text)
 import Data.Text qualified as T
 
+import Hat.Micros (Micros (..))
 import Hat.Rex.Conn (Close (..))
+import Hat.Rex.Control (RequestNo)
 import Hat.Rex.Data (RejectReason (..), Ticket, rejectText)
 import Hat.Rex.Mirror (PaneNews (..))
 import Hat.Rex.Stream (Theme)
@@ -47,11 +50,14 @@ data PaneState = PaneState
     , reopened :: Int
         -- ^ how many times in a row a stream has been asked for again
         -- with none since lasting 'settleDelay'
-    , stream :: Int
-        -- ^ how many streams have been started: the number of the one
-        -- running, or last run
+    , stream :: StreamNo  -- ^ the stream running, or last run
     }
     deriving (Eq, Show)
+
+-- | Which of a pane's streams one is, counted from 1 as they are started;
+-- 0 before the first.
+newtype StreamNo = StreamNo Int
+    deriving (Eq, Ord, Show)
 
 -- | Where a pane stands. A stream's thread runs in exactly the phases
 -- from 'Handshaking' to 'Finishing'.
@@ -88,8 +94,8 @@ phaseOf s = s.phase
 
 -- | Something that happened to a pane.
 data PaneEvent
-    = TicketCame Int Ticket
-        -- ^ the answer to the @data.connect@ of that request number
+    = TicketCame RequestNo Ticket
+        -- ^ the answer to that @data.connect@ request
     | TicketRefused Text
     | Welcomed
     | Refused RejectReason
@@ -102,8 +108,8 @@ data PaneEvent
     | ThreadEnded ThreadEnd
         -- ^ the stream's thread is no more, and so its connection is
         -- closed
-    | Settled Int   -- ^ the wait 'SettleAfter' asked for, for that stream, is over
-    | RetryDue Int  -- ^ the wait 'RetryAfter' asked for, for that stream, is over
+    | Settled StreamNo   -- ^ the wait 'SettleAfter' asked for, for that stream, is over
+    | RetryDue StreamNo  -- ^ the wait 'RetryAfter' asked for, for that stream, is over
     | Unshown       -- ^ the view no longer shows the pane
     deriving (Eq, Show)
 
@@ -117,18 +123,18 @@ data ConnectionEnd
 -- | Something for the pane's owner to do.
 data PaneEffect
     = AskTicket
-    | StartStream Int Int Ticket
-        -- ^ run a thread for the stream of that number, with the ticket
-        -- the request of that number got
-    | StopStream           -- ^ cancel the stream's thread
-    | SettleAfter Int Int  -- ^ say 'Settled' for that stream after so many microseconds
-    | RetryAfter Int Int   -- ^ say 'RetryDue' for that stream after so many microseconds
+    | StartStream StreamNo RequestNo Ticket
+        -- ^ run a thread for that stream, with the ticket that request
+        -- got
+    | StopStream  -- ^ stop the stream's thread
+    | SettleAfter StreamNo Micros  -- ^ say 'Settled' for that stream after so long
+    | RetryAfter StreamNo Micros   -- ^ say 'RetryDue' for that stream after so long
     deriving (Eq, Show)
 
 -- | A pane the view has begun to show.
 opened :: (PaneState, [PaneEffect])
 opened =
-    ( PaneState { phase = AwaitingTicket, screen = NoScreen, reopened = 0, stream = 0 }
+    ( PaneState { phase = AwaitingTicket, screen = NoScreen, reopened = 0, stream = StreamNo 0 }
     , [AskTicket] )
 
 -- | Whether a pane's stream had given its snapshot.
@@ -172,16 +178,15 @@ rejectOutcome = \case
     AlreadyConnected -> StreamBusy (rejectText AlreadyConnected)
     why -> StreamFailed (rejectText why)
 
--- | The waits, in microseconds, before each time in a row a stream is
--- asked for again. After the last of them a pane's stream is not asked
--- for again.
-reopenDelays :: [Int]
-reopenDelays = [100_000, 200_000, 400_000, 800_000, 1_600_000]
+-- | The waits before each time in a row a stream is asked for again.
+-- After the last of them a pane's stream is not asked for again.
+reopenDelays :: [Micros]
+reopenDelays = map Micros [100_000, 200_000, 400_000, 800_000, 1_600_000]
 
--- | How long, in microseconds, a stream has to go on past its snapshot
--- for the next asking-again to count as the first.
-settleDelay :: Int
-settleDelay = 10_000_000
+-- | How long a stream has to go on past its snapshot for the next
+-- asking-again to count as the first.
+settleDelay :: Micros
+settleDelay = Micros 10_000_000
 
 -- | Take what happened to a pane. What does not concern the pane where it
 -- stands changes nothing.
@@ -191,8 +196,8 @@ step s event = case (s.phase, event) of
     (_, Unshown) -> (s { phase = Dropped }, [ StopStream | threadRuns s.phase ])
 
     (AwaitingTicket, TicketCame n ticket) ->
-        ( s { phase = Handshaking, stream = s.stream + 1 }
-        , [StartStream (s.stream + 1) n ticket] )
+        ( s { phase = Handshaking, stream = next }
+        , [StartStream next n ticket] )
     (AwaitingTicket, TicketRefused why) -> rest (Failed ("data.connect: " <> why))
 
     (Handshaking, Welcomed) -> to AwaitingSnapshot
@@ -222,6 +227,7 @@ step s event = case (s.phase, event) of
     _ -> still
   where
     still = (s, [])
+    next = case s.stream of StreamNo k -> StreamNo (k + 1)
     to phase = (s { phase }, [])
     rest = to
     finishing outcome = to (Finishing outcome)

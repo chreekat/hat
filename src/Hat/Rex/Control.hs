@@ -12,6 +12,7 @@ module Hat.Rex.Control
       -- * Client to server
     , hello
     , Call (..)
+    , RequestNo (..)
     , request
     , requestId
     , sessionList
@@ -77,12 +78,16 @@ data Call = Call
     }
     deriving (Eq, Show)
 
+-- | Which of a connection's requests one is, counted from 1.
+newtype RequestNo = RequestNo Int
+    deriving (Eq, Ord, Show)
+
 -- | The id of the request with the given number: the number in decimal.
-requestId :: Int -> Text
-requestId = TL.toStrict . TB.toLazyText . TB.decimal
+requestId :: RequestNo -> Text
+requestId (RequestNo n) = TL.toStrict (TB.toLazyText (TB.decimal n))
 
 -- | A call as the request with the given number.
-request :: Int -> Call -> Value
+request :: RequestNo -> Call -> Value
 request n call = object $
     [ "type" .= ("request" :: Text)
     , "id" .= requestId n

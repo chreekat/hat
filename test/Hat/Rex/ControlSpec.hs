@@ -34,9 +34,9 @@ spec = describe "Rex control protocol" $ do
         it "writes the hello and the attach sequence as recorded" $ do
             sent <- map snd . filter ((== ClientToServer) . fst) <$> transcript "r19"
             [ hello "linux"
-              , request 1 sessionList
-              , request 2 (sessionAttach sid)
-              , request 3 (dataConnect sid bid)
+              , request (RequestNo 1) sessionList
+              , request (RequestNo 2) (sessionAttach sid)
+              , request (RequestNo 3) (dataConnect sid bid)
               ] `shouldBe` take 4 sent
 
         it "reads the recorded results" $ do
@@ -86,7 +86,7 @@ spec = describe "Rex control protocol" $ do
 
         it "writes a view request as recorded" $ do
             sent <- map snd . filter ((== ClientToServer) . fst) <$> transcript "r19"
-            request 6 (sessionView sid) `shouldBe` sent !! 6
+            request (RequestNo 6) (sessionView sid) `shouldBe` sent !! 6
 
     describe "welcome" $ do
         let welcome rev = Welcome { protocol = "rex.control.v1", revision = rev }

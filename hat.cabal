@@ -107,6 +107,7 @@ library
         Hat.Model.PaneKind
         Hat.Model.PasteBuffers
         Hat.Path
+        Hat.Micros
         Hat.PtrEq
         Hat.Rex.Compose
         Hat.Rex.Conn

@@ -17,7 +17,7 @@ import Test.Hspec
 
 import Hat.PtyDriver
 import Hat.Client.Rex (platform)
-import Hat.Rex.Control (dataConnect, hello, request)
+import Hat.Rex.Control (RequestNo (..), dataConnect, hello, request)
 import Hat.Rex.Corpus
 import Hat.Rex.ReplayServer
 import Hat.Term.Emulator qualified as Emu
@@ -87,8 +87,8 @@ spec = do
                 o .: "payload" >>= (.: "session_id")) v] ]
         first : second : _ <- pure streams
         let attach = takeThrough ((== Just "4") . responseTo . snd) recorded
-            again = 5
-            asked = (ClientToServer, request again (dataConnect sid first.block))
+            again = 5 :: Int
+            asked = (ClientToServer, request (RequestNo again) (dataConnect sid first.block))
             answer = (ServerToClient, object
                 [ "type" .= ("response" :: Text), "id" .= T.pack (show again), "seq" .= (1 :: Int)
                 , "payload" .= object ["ticket" .= ("<redacted>" :: Text)] ])

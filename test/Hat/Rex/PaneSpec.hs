@@ -6,7 +6,9 @@ import Test.Hspec
 import Test.Hspec.QuickCheck (prop)
 import Test.QuickCheck
 
+import Hat.Micros (Micros (..))
 import Hat.Rex.Conn (Close (..))
+import Hat.Rex.Control (RequestNo (..))
 import Hat.Rex.Data (RejectReason (..), Ticket, ticketFromText)
 import Hat.Rex.Mirror (PaneNews (..))
 import Hat.Rex.Pane
@@ -30,7 +32,7 @@ closed code reason = ConnectionEnded (ClosedByServer Close { code = fromIntegral
 
 -- | The events of a stream that gets as far as mirroring.
 mirroring :: [PaneEvent]
-mirroring = [TicketCame 3 ticket, Welcomed, SnapshotCame]
+mirroring = [TicketCame (RequestNo 3) ticket, Welcomed, SnapshotCame]
 
 -- | A stream that begins and is then cut short, its thread ending.
 cutShort :: [PaneEvent]
@@ -42,7 +44,7 @@ newtype Events = Events [PaneEvent]
 
 instance Arbitrary Events where
     arbitrary = Events <$> listOf (frequency
-        [ (4, pure (TicketCame 3 ticket))
+        [ (4, pure (TicketCame (RequestNo 3) ticket))
         , (1, pure (TicketRefused "no"))
         , (4, pure Welcomed)
         , (1, Refused <$> elements [TicketInvalid, AlreadyConnected, StreamUnavailable, UnknownReason 9])
@@ -57,8 +59,8 @@ instance Arbitrary Events where
                 [ (4000, "block closed"), (1000, ""), (1013, "data reconnect required")
                 , (1001, "keepalive timeout"), (1011, "data provider failed") ] ])
         , (5, ThreadEnded <$> elements [Returned, Died "boom", Stopped])
-        , (2, Settled <$> choose (0, 8))
-        , (5, RetryDue <$> choose (0, 8))
+        , (2, Settled . StreamNo <$> choose (0, 8))
+        , (5, RetryDue . StreamNo <$> choose (0, 8))
         , (1, pure Unshown) ])
     shrink (Events es) = Events <$> shrinkList (const []) es
 
@@ -76,15 +78,15 @@ spec = describe "Rex pane" $ do
     describe "a stream" $ do
         it "is started with the ticket asked for at the pane's opening" $ do
             snd opened `shouldBe` [AskTicket]
-            effectsOf [TicketCame 3 ticket] `shouldBe` [StartStream 1 3 ticket]
+            effectsOf [TicketCame (RequestNo 3) ticket] `shouldBe` [StartStream (StreamNo 1) (RequestNo 3) ticket]
 
         it "is mirrored once welcomed and its snapshot has come" $ do
             phaseAfter mirroring `shouldBe` Mirroring
             paneView (fst (run mirroring)) `shouldBe` ViewTerminal Nothing Nothing
 
         it "is not started for a ticket that comes while one runs" $
-            effectsOf (mirroring <> [TicketCame 4 ticket]) `shouldBe`
-                [StartStream 1 3 ticket, SettleAfter 1 settleDelay]
+            effectsOf (mirroring <> [TicketCame (RequestNo 4) ticket]) `shouldBe`
+                [StartStream (StreamNo 1) (RequestNo 3) ticket, SettleAfter (StreamNo 1) settleDelay]
 
     describe "a pane with no ticket" $
         it "says why" $
@@ -124,22 +126,22 @@ spec = describe "Rex pane" $ do
 
     describe "a stream cut short after it began" $ do
         it "is asked for again after a wait, once its thread has ended" $ do
-            effectsOf (mirroring <> [ConnectionEnded Lost]) `shouldNotContain` [RetryAfter 1 100_000]
-            last (snd (run cutShort)) `shouldBe` [RetryAfter 1 100_000]
-            last (snd (run (cutShort <> [RetryDue 1]))) `shouldBe` [AskTicket]
+            effectsOf (mirroring <> [ConnectionEnded Lost]) `shouldNotContain` [RetryAfter (StreamNo 1) (Micros 100_000)]
+            last (snd (run cutShort)) `shouldBe` [RetryAfter (StreamNo 1) (Micros 100_000)]
+            last (snd (run (cutShort <> [RetryDue (StreamNo 1)]))) `shouldBe` [AskTicket]
 
         it "keeps its terminal on show while it is asked for again" $
             paneView (fst (run cutShort)) `shouldBe` ViewTerminal Nothing Nothing
 
         it "is not asked for again by a wait that was for an earlier stream" $
-            last (snd (run (cutShort <> [RetryDue 0]))) `shouldBe` []
+            last (snd (run (cutShort <> [RetryDue (StreamNo 0)]))) `shouldBe` []
 
         it "waits longer each time in a row, then rests on why the last ended" $ do
-            let oneMore = [RetryDue 1, TicketCame 4 ticket, Welcomed, SnapshotCame, ConnectionEnded Lost, ThreadEnded Returned]
+            let oneMore = [RetryDue (StreamNo 1), TicketCame (RequestNo 4) ticket, Welcomed, SnapshotCame, ConnectionEnded Lost, ThreadEnded Returned]
                 rounds n = cutShort <> concat (replicate n oneMore)
                 -- The stream's number goes up with each one started.
                 renumbered = snd . mapAccumL (\k e -> case e of
-                    RetryDue _ -> (k + 1, RetryDue k)
+                    RetryDue _ -> (k + 1, RetryDue (StreamNo k))
                     other -> (k, other)) (1 :: Int)
                 waits n = [ w | RetryAfter _ w <- effectsOf (renumbered (rounds n)) ]
             waits 4 `shouldBe` reopenDelays
@@ -148,17 +150,17 @@ spec = describe "Rex pane" $ do
                 ViewNotice "the pane's data connection was lost; asking for it again did not help"
 
         it "counts from the first again once a stream has lasted" $ do
-            let lasted = cutShort <> [RetryDue 1, TicketCame 4 ticket, Welcomed, SnapshotCame, Settled 2
+            let lasted = cutShort <> [RetryDue (StreamNo 1), TicketCame (RequestNo 4) ticket, Welcomed, SnapshotCame, Settled (StreamNo 2)
                     , ConnectionEnded Lost, ThreadEnded Returned]
-            last (snd (run lasted)) `shouldBe` [RetryAfter 2 100_000]
+            last (snd (run lasted)) `shouldBe` [RetryAfter (StreamNo 2) (Micros 100_000)]
 
     describe "a stream refused" $ do
         it "is asked for again when the server still holds the client's last stream of the pane" $
-            effectsOf [TicketCame 3 ticket, Refused AlreadyConnected, ThreadEnded Returned]
-                `shouldBe` [StartStream 1 3 ticket, RetryAfter 1 100_000]
+            effectsOf [TicketCame (RequestNo 3) ticket, Refused AlreadyConnected, ThreadEnded Returned]
+                `shouldBe` [StartStream (StreamNo 1) (RequestNo 3) ticket, RetryAfter (StreamNo 1) (Micros 100_000)]
 
         it "fails the pane for any other reason" $
-            paneView (fst (run [TicketCame 3 ticket, Refused TicketInvalid, ThreadEnded Returned]))
+            paneView (fst (run [TicketCame (RequestNo 3) ticket, Refused TicketInvalid, ThreadEnded Returned]))
                 `shouldBe` ViewNotice "the data ticket was unknown, expired or already used"
 
     describe "a stream that ends for good" $ do
@@ -167,14 +169,14 @@ spec = describe "Rex pane" $ do
                 `shouldBe` ViewTerminal Nothing (Just "the pane's stream ended: (status 1000)")
 
         it "says why in the pane's place when no terminal came" $
-            paneView (fst (run [TicketCame 3 ticket, Welcomed, closed 1000 "", ThreadEnded Returned]))
+            paneView (fst (run [TicketCame (RequestNo 3) ticket, Welcomed, closed 1000 "", ThreadEnded Returned]))
                 `shouldBe` ViewNotice "the pane's stream ended: (status 1000)"
 
     describe "a stream's thread that ends with no word of its connection" $
         it "fails the pane with how it ended" $ do
             paneView (fst (run (mirroring <> [ThreadEnded (Died "boom")])))
                 `shouldBe` ViewNotice "the pane's stream failed: boom"
-            paneView (fst (run [TicketCame 3 ticket, ThreadEnded Returned]))
+            paneView (fst (run [TicketCame (RequestNo 3) ticket, ThreadEnded Returned]))
                 `shouldBe` ViewNotice "the pane's stream stopped without a word"
 
     describe "a terminal's news" $
