@@ -156,6 +156,7 @@ data Event
 data SessionEvent
     = ViewChanged Int  -- ^ the revision the session's view now has
     | TitleChanged BlockId Text  -- ^ a terminal's new title
+    | BlockClosed BlockId  -- ^ a block has left the session for good
     | UnknownSessionEvent Text
     deriving (Eq, Show)
 
@@ -200,6 +201,7 @@ decodeServerMessage bs = first T.pack $
         _ -> pure (UnknownEvent name)
     sessionEvent name o = case name of
         "session_view_changed" -> ViewChanged <$> o .: "revision"
+        "block_closed" -> BlockClosed <$> o .: "block_id"
         "block_event" -> do
             creator <- o .:? "creator_name"
             blockEvent <- o .: "name"

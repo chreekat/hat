@@ -5,7 +5,7 @@
 -- server: events say that it changed, never how. Rex sends
 -- @session_view_changed@ after every event that changes what the view
 -- reports, so the events naming one change (a window made active, a block
--- closed) need no handling of their own.
+-- closed) change nothing of the view held.
 module Hat.Rex.Session
     ( chooseSession
       -- * Following a session
@@ -55,7 +55,8 @@ data Session = Session
         -- ^ the last title each terminal has told of, whether or not the
         -- view holds its block: a title can come before the view that
         -- first holds the block, and a block can leave the view and
-        -- come back
+        -- come back. A block that has closed has none: the server
+        -- names no block twice, so it is not heard of again.
     , covered :: Int
         -- ^ the place among the connection's events up to which the view
         -- takes them into account
@@ -132,6 +133,8 @@ applyEvent at event s = case event of
     SessionDestroyed sid | sid == s.sessionId -> SessionOver
     SessionEvent sid (TitleChanged bid title) | sid == s.sessionId ->
         Step s { titles = Map.insert bid title s.titles } []
+    SessionEvent sid (BlockClosed bid) | sid == s.sessionId ->
+        Step s { titles = Map.delete bid s.titles } []
     SessionEvent sid (ViewChanged revision) | sid == s.sessionId, at > s.covered ->
         refetch s { heard = max s.heard revision }
     EventDropped (Just sid) | sid == s.sessionId, at > s.covered ->

@@ -75,7 +75,8 @@ spec = describe "Rex control protocol" $ do
                          , Right (EventMessage n e) <- [decodeValue v] ]
             map fst events `shouldBe` [1 .. 6]
             filter (known . snd) events `shouldBe`
-                [ (5, SessionEvent sid (ViewChanged 2)), (6, SessionDestroyed sid) ]
+                [ (4, SessionEvent sid (BlockClosed bid)), (5, SessionEvent sid (ViewChanged 2))
+                , (6, SessionDestroyed sid) ]
 
         it "reads the view session.view gives as the one the attach gave" $ do
             msgs <- transcript "r19"
