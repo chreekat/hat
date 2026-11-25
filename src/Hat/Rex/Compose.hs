@@ -5,12 +5,10 @@
 module Hat.Rex.Compose
     ( PaneContent (..)
     , TerminalContent (..)
-    , printable
     , rexFrame
     , statusRows
     ) where
 
-import Data.Char (GeneralCategory (..), generalCategory)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, listToMaybe)
@@ -23,6 +21,7 @@ import Data.Vector qualified as V
 import Hat.Geometry
 import Hat.Model.Ids (PaneId (..))
 import Hat.Model.Options
+import Hat.Printable (Printable, printable, printed)
 import Hat.Rex.Layout
 import Hat.Rex.View
 import Hat.Server.Format (formatCtx)
@@ -39,7 +38,7 @@ import Hat.TextWidth (charWidth)
 -- | What a pane shows.
 data PaneContent
     = Terminal TerminalContent
-    | Notice Text
+    | Notice Printable
         -- ^ words about the pane in place of a screen, wrapped to its place
     deriving (Eq, Show)
 
@@ -48,32 +47,20 @@ data TerminalContent = TerminalContent
         -- ^ its screen, from its top left; clipped or padded to its place
     , cursor :: Maybe Pos
         -- ^ where on its screen the cursor shows, when it does
-    , footer :: Maybe Text
+    , footer :: Maybe Printable
         -- ^ a line about the pane, drawn over the last row of its place;
         -- a pane with one shows no cursor
     }
     deriving (Eq, Show)
 
--- | Text from outside made safe to draw: nothing in it can act on the
--- terminal it is written to. Control characters and line separators read
--- as spaces; characters that only direct formatting are left out.
-printable :: Text -> Text
-printable = T.concatMap $ \c -> case generalCategory c of
-    Control -> " "
-    LineSeparator -> " "
-    ParagraphSeparator -> " "
-    Format -> ""
-    Surrogate -> ""
-    _ -> T.singleton c
-
--- | The cells that draw text from outside: a wide character with the cell
--- it continues into, a character of no width left out.
-textCells :: Cell.Style -> Text -> [[Cell]]
+-- | The cells that draw text: a wide character with the cell it
+-- continues into, a character of no width left out.
+textCells :: Cell.Style -> Printable -> [[Cell]]
 textCells style t =
     [ case charWidth c of
         2 -> [Cell.Cell (Cell.Glyph c [] Cell.Wide) style, Cell.Cell Cell.Continuation style]
         _ -> [glyphCell c style]
-    | c <- T.unpack (printable t), charWidth c > 0 ]
+    | c <- T.unpack (printed t), charWidth c > 0 ]
 
 -- | The part of a terminal a window is drawn in, above the status rows.
 -- A terminal with no row to spare shows no status.
@@ -184,35 +171,36 @@ placed r = \case
 -- in the session's order, counted from one as Rex's own tools count it,
 -- as its index; the right side holds the focused pane's title where one
 -- is known.
-statusRows :: Int -> View -> Map BlockId Text -> [V.Vector Cell]
+statusRows :: Int -> View -> Map BlockId Printable -> [V.Vector Cell]
 statusRows width view titles = Status.statusRows ctx opts width
   where
-    -- A name is text from outside, and a format reads @#@ in it.
-    named = T.replace "#" "##" . printable
+    -- What the formats read of the view; a format reads @#@ in it.
+    shown :: [(Text, Printable)] -> Map Text Text
+    shown = Map.fromList . map (fmap (T.replace "#" "##" . printed))
     opts = applyEntry "status-right"
         (OVScalar "#{?pane_title,\"#{=21:pane_title}\" ,}[read-only]") defaultOptions
     numbered = zip [1 ..] view.windows :: [(Int, Window)]
     active = [ nw | nw@(_, w) <- numbered, Just w.windowId == view.activeWindow ]
-    title = fromMaybe "" $ do
+    title = fromMaybe mempty $ do
         (_, w) <- listToMaybe active
         bid <- w.focusedBlock
         Map.lookup bid titles
-    vars = Map.union (Map.fromList $
-        [ ("session_name", named view.label), ("pane_title", named title) ]
-            <> concat [ [("window_index", number n), ("window_name", named w.label)] | (n, w) <- active ])
+    vars = Map.union (shown $
+        [ ("session_name", printable view.label), ("pane_title", title) ]
+            <> concat [ [("window_index", number n), ("window_name", printable w.label)] | (n, w) <- active ])
         (optionFormats opts)
     windowVars :: (Int, Window) -> Map Text Text
     windowVars (n, w) =
         let current = Just w.windowId == view.activeWindow
             flags = (if current then "*" else "") <> maybe "" (const "Z") w.zoomedBlock
-        in Map.fromList
-            [ ("window_index", number n), ("window_name", named w.label)
+        in shown
+            [ ("window_index", number n), ("window_name", printable w.label)
             , ("window_flags", flags), ("window_raw_flags", flags)
             , ("window_active", flag current), ("window_last_flag", "0")
             , ("window_bell_flag", "0"), ("window_activity_flag", "0")
             , ("window_silence_flag", "0") ]
-    flag b = if b then "1" else "0" :: Text
-    number = T.pack . show
+    flag b = if b then "1" else "0"
+    number = printable . T.pack . show
     -- No default format reads the clock once status-right does not.
     epoch = utcToZonedTime utc (posixSecondsToUTCTime 0)
     ctx = (formatCtx vars (const "") epoch) { Format.windows = map windowVars numbered }

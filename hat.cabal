@@ -108,6 +108,7 @@ library
         Hat.Model.PasteBuffers
         Hat.Path
         Hat.Micros
+        Hat.Printable
         Hat.PtrEq
         Hat.Rex.Compose
         Hat.Rex.Conn

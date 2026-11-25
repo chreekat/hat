@@ -49,6 +49,7 @@ import Hat.Client.Tty
 import Hat.Geometry (Pos (..), Size (..))
 import Hat.Micros (Micros (..))
 import Hat.Model.Options (defaultOptions, optionArray)
+import Hat.Printable (Printable, printable, printed)
 import Hat.Rex.Compose
 import Hat.Rex.Conn
 import Hat.Rex.Control
@@ -73,10 +74,9 @@ import Hat.Transport.Wire (DrawOp (..))
 -- | An attach that ends before or after it began, or goes on.
 type Attempt a = IO (Either ExitReason a)
 
--- | End an attach with words for the user, some of which may be the
--- server's.
-refuse :: Text -> ExitReason
-refuse = Rejected . TE.encodeUtf8 . printable
+-- | End an attach with words for the user.
+refuse :: Printable -> ExitReason
+refuse = Rejected . TE.encodeUtf8 . printed
 
 -- | Go on with an attempt's result, or end with why there is none.
 andThen :: Attempt a -> (a -> IO ExitReason) -> IO ExitReason
@@ -89,13 +89,13 @@ runRexAttach target = do
     inp <- probeTerminal stdInput
     out <- probeTerminal stdOutput
     case diagnoseTerminal inp out of
-        Just msg -> pure (refuse msg)
+        Just msg -> pure (refuse (printable msg))
         Nothing -> localDialect `andThen` \dialect -> do
             enc <- getFileSystemEncoding
             path <- B.useAsCStringLen target.socket (GHC.peekCStringLen enc)
             logDir <- lookupEnv "HAT_REX_LOG"
             withLog logDir "control.jsonl" $ \controlLog ->
-                fmap (either refuse id) $
+                fmap (either (refuse . printable) id) $
                 withConnection path "/api/control" "rex.control.v1" $ \ws -> do
                     let control = Logged
                             { conn = ws
@@ -150,7 +150,7 @@ localDialect = do
     case mterm of
         Just t | not (null t) -> do
             caps <- readTermCaps (T.pack t)
-            pure $ either (Left . refuse) (Right . dialectOf) $
+            pure $ either (Left . refuse . printable) (Right . dialectOf) $
                 caps >>= \c -> localTerm (T.pack t) c (T.pack <$> colorterm)
         _ -> pure (Left (refuse "TERM is not set"))
 
@@ -180,8 +180,8 @@ withConnection path endpoint subprotocol body = connectTo path >>= \case
 ended :: Received -> ExitReason
 ended = \case
     PeerClosed c | not (T.null c.reason) ->
-        refuse ("the Rex server closed the connection: " <> c.reason)
-    FramingBroken why -> refuse why
+        refuse ("the Rex server closed the connection: " <> printable c.reason)
+    FramingBroken why -> refuse (printable why)
     _ -> ServerDied
 
 -- | Greet the server, pick the session and attach to it. Gives the session
@@ -193,7 +193,7 @@ attachSession control wanted = do
     let -- The next message that is not an event; events are kept.
         next = recvControl control >>= \case
             GotText bs -> case decodeServerMessage bs of
-                Left e -> pure (Left (refuse ("unreadable Rex message: " <> e)))
+                Left e -> pure (Left (refuse ("unreadable Rex message: " <> printable e)))
                 Right (EventMessage at ev) -> modifyIORef' early ((at, ev) :) >> next
                 Right (UnknownMessage _) -> next
                 Right msg -> pure (Right msg)
@@ -204,14 +204,14 @@ attachSession control wanted = do
             sendControl control (request n c)
             let await = next >>= \case
                     Right (ResponseMessage r) | r.id == requestId n -> pure $ case r.result of
-                        Left why -> Left (refuse (c.method <> ": " <> why))
-                        Right v -> either (Left . refuse . ((c.method <> ": ") <>)) Right (decode r v)
+                        Left why -> Left (refuse (printable (c.method <> ": " <> why)))
+                        Right v -> either (Left . refuse . printable . ((c.method <> ": ") <>)) Right (decode r v)
                     Right _ -> await
                     Left e -> pure (Left e)
             await
         orEnd :: Attempt a -> (a -> Attempt b) -> Attempt b
         orEnd attempt k = attempt >>= either (pure . Left) k
-        checked = either (Left . refuse) Right
+        checked = either (Left . refuse . printable) Right
     sendControl control (hello platform)
     next `orEnd` \case
         WelcomeMessage w | Right () <- checkWelcome w ->
@@ -222,7 +222,7 @@ attachSession control wanted = do
                 `orEnd` \(followed, effects) -> do
                     events <- reverse <$> readIORef early
                     pure (Right (followed, effects, events))
-        WelcomeMessage w -> pure (Left (refuse (either id (const "") (checkWelcome w))))
+        WelcomeMessage w -> pure (Left (refuse (printable (either id (const "") (checkWelcome w)))))
         _ -> pure (Left (refuse "the Rex server did not start with a welcome"))
 
 -- | This system by the protocol's name for it.
@@ -245,11 +245,11 @@ paneContent
     :: Block -> PaneView -> Maybe (V.Vector (V.Vector Cell), Maybe Pos) -> Maybe PaneContent
 paneContent block view screen
     | block.creatorName /= Just terminalCreator = Just . Notice $
-        "not a terminal: " <> maybe "a block with no creator named" id block.creatorName
+        "not a terminal: " <> maybe "a block with no creator named" printable block.creatorName
     | otherwise = case (view, screen) of
-        (ViewNotice why, _) -> Just (Notice why)
+        (ViewNotice why, _) -> Just (Notice (printable why))
         (ViewTerminal theme footer, Just (cells, cursor)) -> Just $ Terminal TerminalContent
-            { cells = maybe id painted theme cells, cursor, footer }
+            { cells = maybe id painted theme cells, cursor, footer = printable <$> footer }
         (ViewTerminal _ _, Nothing) -> Nothing
         (ViewNothing, _) -> Nothing
   where
@@ -366,21 +366,21 @@ showSession server dialect control session0 effects0 early = withScope $ \scope 
             ServerSaid _ -> follow s
         advance = \case
             SessionOver -> pure SessionEnded
-            SessionBroken why -> pure (refuse why)
+            SessionBroken why -> pure (refuse (printable why))
             Step s effects -> do
                 atomically (writeTVar shown s >> touch)
                 mapM_ perform effects
                 follow s
         reader = recvControl control >>= \case
             GotText bs -> case decodeServerMessage bs of
-                Left e -> tell (ControlEnded (refuse ("unreadable Rex message: " <> e)))
+                Left e -> tell (ControlEnded (refuse ("unreadable Rex message: " <> printable e)))
                 Right msg -> tell (ServerSaid msg) >> reader
             GotBinary _ -> reader
             other -> tell (ControlEnded (ended other))
         -- The reader says for itself why the connection ended; an end it
         -- did not see coming is said for it.
         readerEnded = \case
-            Died why -> tell (ControlEnded (refuse ("reading the Rex server's messages failed: " <> why)))
+            Died why -> tell (ControlEnded (refuse ("reading the Rex server's messages failed: " <> printable why)))
             Returned -> pure ()
             Stopped -> pure ()
         keys st = do
@@ -416,17 +416,18 @@ showSession server dialect control session0 effects0 early = withScope $ \scope 
 -- The status rows are kept from one frame to the next while nothing they
 -- draw has changed.
 currentFrame
-    :: IORef (Maybe ((Int, View, Map BlockId Text), [V.Vector Cell]))
+    :: IORef (Maybe ((Int, View, Map BlockId Printable), [V.Vector Cell]))
     -> Size -> TVar Session -> TVar (Map BlockId MirroredPane) -> IO (Frame, Maybe Pos)
 currentFrame statusMemo sz shown panes = do
     session <- readTVarIO shown
     mirrored <- readTVarIO panes
     let view = heldView session
-        key = (fromIntegral sz.cols, view, paneTitles session)
+        titles = printable <$> paneTitles session
+        key = (fromIntegral sz.cols, view, titles)
     status <- readIORef statusMemo >>= \case
         Just (k, rows) | k == key -> pure rows
         _ -> do
-            let rows = statusRows (fromIntegral sz.cols) view (paneTitles session)
+            let rows = statusRows (fromIntegral sz.cols) view titles
             rows <$ writeIORef statusMemo (Just (key, rows))
     case activeWindowOf view of
         Nothing -> pure (blankFrame sz, Nothing)

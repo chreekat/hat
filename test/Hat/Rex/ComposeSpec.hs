@@ -11,6 +11,7 @@ import Test.QuickCheck
 
 import Hat.Geometry
 import Hat.Gen.Cells
+import Hat.Printable (Printable, printable, printed)
 import Hat.Rex.Compose
 import Hat.Rex.Gen (genWindow, shrinkWindow)
 import Hat.Rex.View
@@ -25,7 +26,7 @@ content :: [Text] -> Maybe Pos -> PaneContent
 content ls cursor = Terminal TerminalContent { cells = screen ls, cursor, footer = Nothing }
 
 -- | A pane's content with a line over its last row.
-footed :: Text -> PaneContent -> PaneContent
+footed :: Printable -> PaneContent -> PaneContent
 footed t = \case
     Terminal c -> Terminal c { footer = Just t }
     other -> other
@@ -79,11 +80,11 @@ instance Arbitrary Drawn where
             <*> (fromIntegral <$> frequency [(1, choose (1, 4 :: Int)), (3, choose (5, 60))])
         let everyone = [ b.blockId | l <- win.layers, b <- l.blocks ]
         contents <- mapM (\bid -> (,) bid <$> oneof
-            [ Notice <$> genOutsideText
+            [ Notice . printable <$> genOutsideText
             , do
                 cells <- genGrid
                 cursor <- oneof [pure Nothing, Just <$> (Pos <$> choose (0, 12) <*> choose (0, 30))]
-                footer <- oneof [pure Nothing, Just <$> genOutsideText]
+                footer <- oneof [pure Nothing, Just . printable <$> genOutsideText]
                 pure (Terminal TerminalContent { cells, cursor, footer }) ]) everyone
         shownOnes <- sublistOf contents
         Drawn sz win (Map.fromList shownOnes) <$> genOutsideText
@@ -97,7 +98,7 @@ instance Arbitrary Drawn where
             <> [ Drawn sz win contents name Map.empty | not (Map.null titles) ]
       where
         lesser = \case
-            Notice t -> Notice <$> shrinkText t
+            Notice t -> Notice . printable <$> shrinkText (printed t)
             Terminal c -> [ Terminal c { cells = g } | g <- shrinkGrid c.cells ]
                 <> [ Terminal c { footer = Nothing } | Just _ <- [c.footer] ]
 
@@ -127,7 +128,8 @@ spec = describe "Rex frame" $ do
                     , zoomedBlock = win.zoomedBlock, layers = win.layers }
                 session = View
                     { revision = 1, label = name, activeWindow = Just win.windowId, windows = [named] }
-                frame = fst (rexFrame sz (statusRows (fromIntegral sz.cols) session titles) win contents)
+                status = statusRows (fromIntegral sz.cols) session (printable <$> titles)
+                frame = fst (rexFrame sz status win contents)
             in map V.length (V.toList frame) === replicate (fromIntegral sz.rows) (fromIntegral sz.cols)
                 .&&. concatMap faults (V.toList frame) === []
 
