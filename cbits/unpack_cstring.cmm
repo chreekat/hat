@@ -10,7 +10,8 @@
  * It is written against that runtime's internals -- the closure's layout
  * and the name unpackCString# is linked by -- so a compiler that changes
  * them fails to build this file: the moment to check whether its runtime
- * carries the fix, and to delete this.
+ * carries the fix (tools/ghc-27272/run.sh hangs on one that does not), and
+ * to delete this.
  */
 
 #include "Cmm.h"
