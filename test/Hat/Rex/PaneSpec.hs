@@ -64,15 +64,6 @@ instance Arbitrary Events where
         , (1, pure Unshown) ])
     shrink (Events es) = Events <$> shrinkList (const []) es
 
--- | Whether a phase has a stream's thread running.
-streaming :: Phase -> Bool
-streaming = \case
-    Handshaking -> True
-    AwaitingSnapshot -> True
-    Mirroring -> True
-    Finishing _ -> True
-    _ -> False
-
 spec :: Spec
 spec = describe "Rex pane" $ do
     describe "a stream" $ do
@@ -83,6 +74,12 @@ spec = describe "Rex pane" $ do
         it "is mirrored once welcomed and its snapshot has come" $ do
             phaseAfter mirroring `shouldBe` Mirroring
             paneView (fst (run mirroring)) `shouldBe` ViewTerminal Nothing Nothing
+
+        it "that says something out of turn is stopped, and fails the pane" $ do
+            let twice = run (mirroring <> [SnapshotCame])
+            last (snd twice) `shouldBe` [StopStream]
+            paneView (fst (run (mirroring <> [SnapshotCame, ConnectionEnded Lost, ThreadEnded Stopped])))
+                `shouldBe` ViewNotice "the pane's stream said its snapshot came out of turn"
 
         it "is not started for a ticket that comes while one runs" $
             effectsOf (mirroring <> [TicketCame (RequestNo 4) ticket]) `shouldBe`
@@ -221,5 +218,5 @@ spec = describe "Rex pane" $ do
                     Failed _ -> True
                     _ -> False
                 | (s, e@(ThreadEnded _)) <- zip (scanl (\st ev -> fst (step st ev)) (fst opened) es) es
-                , streaming (phaseOf s)
+                , threadRuns (phaseOf s)
                 , let (s', effects) = step s e ]

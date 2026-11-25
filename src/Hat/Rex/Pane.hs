@@ -20,6 +20,7 @@ module Hat.Rex.Pane
     , StreamNo (..)
     , opened
     , step
+    , threadRuns
       -- * What it decides by
     , StreamOutcome (..)
     , Began (..)
@@ -188,49 +189,85 @@ reopenDelays = map Micros [100_000, 200_000, 400_000, 800_000, 1_600_000]
 settleDelay :: Micros
 settleDelay = Micros 10_000_000
 
--- | Take what happened to a pane. What does not concern the pane where it
--- stands changes nothing.
+-- | Take what happened to a pane.
+--
+-- What comes too late to matter changes nothing: anything at all once the
+-- pane is dropped, a ticket when none is awaited, a wait's end when what
+-- it was for is past, and what a stream said before its end was decided.
+-- A stream that says something out of turn is stopped, and fails the
+-- pane.
 step :: PaneState -> PaneEvent -> (PaneState, [PaneEffect])
-step s event = case (s.phase, event) of
-    (Dropped, _) -> still
-    (_, Unshown) -> (s { phase = Dropped }, [ StopStream | threadRuns s.phase ])
+step s event = case s.phase of
+    Dropped -> still
+    _ -> case event of
+        Unshown -> (s { phase = Dropped }, [ StopStream | threadRuns s.phase ])
 
-    (AwaitingTicket, TicketCame n ticket) ->
-        ( s { phase = Handshaking, stream = next }
-        , [StartStream next n ticket] )
-    (AwaitingTicket, TicketRefused why) -> rest (Failed ("data.connect: " <> why))
+        TicketCame n ticket -> case s.phase of
+            AwaitingTicket -> (s { phase = Handshaking, stream = next }, [StartStream next n ticket])
+            _ -> still
+        TicketRefused why -> case s.phase of
+            AwaitingTicket -> rest (Failed ("data.connect: " <> why))
+            _ -> still
 
-    (Handshaking, Welcomed) -> to AwaitingSnapshot
-    (Handshaking, Refused why) -> finishing (rejectOutcome why)
-    (Handshaking, HandshakeBroken why) -> finishing (StreamFailed why)
-    (Handshaking, ConnectionEnded end) -> finishing (connectionOutcome BeforeSnapshot end)
+        Welcomed -> said "it was welcomed" $ \case
+            Handshaking -> Just (to AwaitingSnapshot)
+            _ -> Nothing
+        Refused why -> said "it was refused" $ \case
+            Handshaking -> Just (finishing (rejectOutcome why))
+            _ -> Nothing
+        HandshakeBroken why -> said "it had no handshake" $ \case
+            Handshaking -> Just (finishing (StreamFailed why))
+            _ -> Nothing
+        SnapshotCame -> said "its snapshot came" $ \case
+            AwaitingSnapshot -> Just
+                ( s { phase = Mirroring, screen = Screen Nothing Running }
+                , [SettleAfter s.stream settleDelay] )
+            _ -> Nothing
+        SnapshotUndecodable why -> said "its snapshot could not be read" $ \case
+            AwaitingSnapshot -> Just (finishing (StreamFailed why))
+            _ -> Nothing
+        News news -> said "it had news" $ \case
+            Mirroring -> Just (s { screen = told news s.screen }, [])
+            _ -> Nothing
+        Unfollowable why -> said "it could not be followed" $ \case
+            Mirroring -> Just (finishing (StreamFailed why))
+            _ -> Nothing
+        ConnectionEnded end -> said "its connection ended" $ \case
+            Handshaking -> Just (finishing (connectionOutcome BeforeSnapshot end))
+            AwaitingSnapshot -> Just (finishing (connectionOutcome BeforeSnapshot end))
+            Mirroring -> Just (finishing (connectionOutcome AfterSnapshot end))
+            _ -> Nothing
 
-    (AwaitingSnapshot, SnapshotCame) ->
-        ( s { phase = Mirroring, screen = Screen Nothing Running }
-        , [SettleAfter s.stream settleDelay] )
-    (AwaitingSnapshot, SnapshotUndecodable why) -> finishing (StreamFailed why)
-    (AwaitingSnapshot, ConnectionEnded end) -> finishing (connectionOutcome BeforeSnapshot end)
+        ThreadEnded end -> case s.phase of
+            Finishing outcome -> after outcome
+            phase | threadRuns phase -> after . StreamFailed $ case end of
+                Died why -> "the pane's stream failed: " <> why
+                Returned -> "the pane's stream stopped without a word"
+                Stopped -> "the pane's stream was stopped"
+            _ -> still
 
-    (Mirroring, News news) -> (s { screen = told news s.screen }, [])
-    (Mirroring, Unfollowable why) -> finishing (StreamFailed why)
-    (Mirroring, ConnectionEnded end) -> finishing (connectionOutcome AfterSnapshot end)
-    (Mirroring, Settled n) | n == s.stream -> (s { reopened = 0 }, [])
-
-    (Finishing outcome, ThreadEnded _) -> after outcome
-    (phase, ThreadEnded end) | threadRuns phase -> after . StreamFailed $ case end of
-        Died why -> "the pane's stream failed: " <> why
-        Returned -> "the pane's stream stopped without a word"
-        Stopped -> "the pane's stream was stopped"
-
-    (Retrying _, RetryDue n) | n == s.stream -> (s { phase = AwaitingTicket }, [AskTicket])
-
-    _ -> still
+        Settled n -> case s.phase of
+            Mirroring | n == s.stream -> (s { reopened = 0 }, [])
+            _ -> still
+        RetryDue n -> case s.phase of
+            Retrying _ | n == s.stream -> (s { phase = AwaitingTicket }, [AskTicket])
+            _ -> still
   where
     still = (s, [])
     next = case s.stream of StreamNo k -> StreamNo (k + 1)
     to phase = (s { phase }, [])
     rest = to
     finishing outcome = to (Finishing outcome)
+    -- Take what a stream's thread said, by what it means in the phases
+    -- it can be said in.
+    said what expected = case expected s.phase of
+        Just stepped -> stepped
+        Nothing -> case s.phase of
+            Finishing _ -> still
+            phase | threadRuns phase ->
+                ( s { phase = Finishing (StreamFailed ("the pane's stream said " <> what <> " out of turn")) }
+                , [StopStream] )
+            _ -> still
     -- The stream's thread has ended: rest, or ask again.
     after = \case
         StreamOver why -> rest (Over why)
