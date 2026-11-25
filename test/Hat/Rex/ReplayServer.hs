@@ -14,9 +14,8 @@ module Hat.Rex.ReplayServer
     ( withReplayServer
     ) where
 
-import Control.Concurrent.Async (asyncWithUnmask, cancel, withAsync)
 import Control.Concurrent.STM
-import Control.Exception (SomeException, bracket, bracket_, finally, handle, mask_)
+import Control.Exception (IOException, bracket, bracket_, handle, mask_, onException)
 import Control.Monad (forever, void, when)
 import Data.Aeson (Value (..))
 import Data.Aeson qualified as Aeson
@@ -40,6 +39,7 @@ import System.Posix.Temp (mkdtemp)
 import Hat.Base64 (base64Encode)
 import Hat.Rex.Corpus
 import Hat.Rex.Data (Nonce (..))
+import Hat.Scope
 
 -- | Run with a scenario's control transcript and data connections served
 -- on a Unix socket in a private directory, given the socket's path, that
@@ -54,9 +54,9 @@ withReplayServer recorded streams body = do
     strayed <- newIORef []
     unsent <- newIORef (length [ () | (ClientToServer, _) <- recorded ])
     serving <- newTVarIO (0 :: Int)
-    handlers <- newIORef []
     bracket (mkdtemp "/tmp/hat-rex-replay-") removeDirectoryRecursive $ \dir ->
-        bracket (N.socket N.AF_UNIX N.Stream N.defaultProtocol) N.close $ \listener -> do
+        bracket (N.socket N.AF_UNIX N.Stream N.defaultProtocol) N.close $ \listener ->
+        withScope $ \scope -> do
             let path = dir </> "server.sock"
                 serve conn = do
                     pending <- WS.makePendingConnection conn WS.defaultConnectionOptions
@@ -69,15 +69,21 @@ withReplayServer recorded streams body = do
                             (accept "rex.control.v1" >>= \c -> control strayed unsent c recorded)
                         "/api/data" -> accept "rex.data.terminal.v1" >>= stream streams
                         _ -> pure ()
-                -- Masked from the accept to the handler's listing: no
-                -- connection is left unclosed, no handler unlisted.
+                -- A client that hangs up ends its handler; nothing more.
+                hungUp = handle (\(_ :: WS.ConnectionException) -> pure ())
+                    . handle (\(_ :: IOException) -> pure ())
+                failed what = \case
+                    Died why -> atomicModifyIORef' strayed
+                        (\noted -> ((what <> " failed: " <> T.unpack why) : noted, ()))
+                    Returned -> pure ()
+                    Stopped -> pure ()
+                -- Masked from the accept to the fork, which hands the
+                -- connection to its handler's end: none is left unclosed.
                 accepting = forever . mask_ $ do
                     (conn, _) <- N.accept listener
-                    -- A client that hangs up ends its handler; nothing more.
-                    h <- asyncWithUnmask $ \unmask ->
-                        unmask (handle (\(_ :: SomeException) -> pure ()) (serve conn))
-                            `finally` N.close conn
-                    modifyIORef' handlers (h :)
+                    void (forkIn scope (\end -> N.close conn >> failed "a connection's handler" end)
+                            (hungUp (serve conn)))
+                        `onException` N.close conn
                 differences = do
                     atomically (readTVar serving >>= check . (== 0))
                     missing <- readIORef unsent
@@ -86,8 +92,8 @@ withReplayServer recorded streams body = do
                                    | missing > 0 ])
             N.bind listener (N.SockAddrUnix path)
             N.listen listener 16
-            withAsync accepting (\_ -> body path dir differences)
-                `finally` (readIORef handlers >>= mapM_ cancel)
+            _ <- forkIn scope (failed "accepting connections") accepting
+            body path dir differences
 
 control :: IORef [String] -> IORef Int -> WS.Connection -> [(Direction, Value)] -> IO ()
 control strayed unsent = go
