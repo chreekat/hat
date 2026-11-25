@@ -202,6 +202,11 @@ spec = describe "Rex frame" $ do
         V.toList (V.map (.content) (V.take 3 (frame V.! 0))) `shouldBe`
             [ Cell.Glyph '\x4e16' [] Cell.Wide, Cell.Continuation, Cell.Glyph 'a' [] Cell.Narrow ]
 
+    it "leaves out of a notice only the characters too wide for its place" $ do
+        let shown = Map.fromList [(BlockId "a", Notice "\x4e16\&ab")]
+        take 2 (rowsText (fst (rexFrame Size { rows = 4, cols = 3 } status sideBySide shown)))
+            `shouldBe` ["a\x2502 ", "b\x2502 "]
+
     it "blanks a wide character the edge of a pane's place cuts in two" $ do
         let wide = Cell.Cell (Cell.Glyph '\x4e16' [] Cell.Wide) Cell.defaultStyle
             row = V.fromList (map (`Cell.glyphCell` Cell.defaultStyle) "abcd")

@@ -161,9 +161,12 @@ placed r = \case
         go used = \case
             ch : rest | used + length ch <= width -> ch : go (used + length ch) rest
             _ -> []
-    wrapped chars = case fitting chars of
+    -- The rows of text wrapped to the place; a character wider than the
+    -- place is on none.
+    wrapped = rows . filter ((<= width) . length)
+    rows chars = case fitting chars of
         [] -> []
-        line -> concat line : wrapped (drop (length line) chars)
+        line -> concat line : rows (drop (length line) chars)
 
 -- | The status line for a session's view, as wide as a terminal: hat's
 -- default @status-format@ over what a Rex view can say. The session's
