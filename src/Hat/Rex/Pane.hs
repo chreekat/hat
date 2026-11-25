@@ -215,7 +215,7 @@ step s event = case (s.phase, event) of
     (phase, ThreadEnded end) | threadRuns phase -> after . StreamFailed $ case end of
         Died why -> "the pane's stream failed: " <> why
         Returned -> "the pane's stream stopped without a word"
-        Cancelled -> "the pane's stream was stopped"
+        Stopped -> "the pane's stream was stopped"
 
     (Retrying _, RetryDue n) | n == s.stream -> (s { phase = AwaitingTicket }, [AskTicket])
 

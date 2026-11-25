@@ -377,7 +377,7 @@ showSession server dialect control session0 effects0 early = withScope $ \scope 
         readerEnded = \case
             Died why -> tell (ControlEnded (refuse ("reading the Rex server's messages failed: " <> why)))
             Returned -> pure ()
-            Cancelled -> pure ()
+            Stopped -> pure ()
         keys st = do
             bs <- B.hGetSome stdin 4096
             if B.null bs then pure Detached else case detachKeys st bs of

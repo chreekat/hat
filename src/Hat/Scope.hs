@@ -2,23 +2,25 @@
 --
 -- A thread forked in a scope cannot outlive it, and cannot exist without
 -- the scope knowing of it. However the thread ends — its action
--- returning, an exception, a cancel — its owner's report is called once
+-- returning, an exception, a stop — its owner's report is called once
 -- with which it was, so a thread's death is a value its owner acts on,
 -- never something that just stops happening.
 module Hat.Scope
     ( Scope
     , withScope
+    , ScopeEnding (..)
     , Task
     , forkIn
     , stopTask
     , ThreadEnd (..)
-    , ending
     ) where
 
-import Control.Concurrent.Async (Async, asyncWithUnmask, cancel)
+import Control.Concurrent.Async (Async, asyncWithUnmask, cancel, uninterruptibleCancel)
 import Control.Concurrent.STM
 import Control.Exception
-    (SomeAsyncException, SomeException (..), bracket, displayException, fromException, mask_, try)
+    ( Exception (..), SomeAsyncException, SomeException (..), bracket, fromException, mask_, onException, try
+    , uninterruptibleMask_ )
+import Control.Monad (unless, when)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
@@ -27,55 +29,90 @@ import Data.Text qualified as T
 -- | How a thread ended.
 data ThreadEnd
     = Returned
-    | Died Text  -- ^ of an exception; its words
-    | Cancelled  -- ^ by an exception thrown at it from outside
+    | Died Text
+        -- ^ of an exception, one thrown at it by other than its owner
+        -- included; its words
+    | Stopped  -- ^ by its owner: 'stopTask', or the end of its scope
     deriving (Eq, Show)
 
--- | Run an action to its end and say how it ended. Nothing is rethrown:
--- an exception thrown at the thread to stop it is 'Cancelled', and the
--- caller, having been told to stop, is to return.
-ending :: IO () -> IO ThreadEnd
-ending action = try action >>= \case
-    Right () -> pure Returned
-    Left (e :: SomeException) -> pure $ case fromException e of
-        Just (_ :: SomeAsyncException) -> Cancelled
-        Nothing -> Died (words' e)
+-- | The threads now running in a scope.
+data Scope = Scope
+    { running :: TVar (Map Int Task)
+    , forked :: TVar Int   -- ^ how many have been forked, for their keys
+    , forking :: TVar Int  -- ^ how many forks are under way, their threads not yet listed
+    , ending :: TVar Bool  -- ^ whether the scope forks no more
+    }
+
+-- | A thread forked in a scope.
+data Task = Task
+    { thread :: Async ()
+    , stopping :: TVar Bool  -- ^ whether its owner has stopped it
+    }
+
+-- | Thrown to one who forks in a scope that is ending.
+data ScopeEnding = ScopeEnding
+
+instance Show ScopeEnding where
+    show ScopeEnding = "the scope is ending"
+
+instance Exception ScopeEnding
+
+-- | Run with a scope for threads. By the time this returns, every thread
+-- forked in the scope has been stopped and has ended, its end reported;
+-- nothing thrown at the caller meanwhile cuts that short, so a thread
+-- that will not end when stopped holds the caller for as long.
+withScope :: (Scope -> IO a) -> IO a
+withScope = bracket
+    (Scope <$> newTVarIO Map.empty <*> newTVarIO 0 <*> newTVarIO 0 <*> newTVarIO False)
+    (\scope -> uninterruptibleMask_ $ do
+        atomically (writeTVar scope.ending True)
+        tasks <- atomically $ do
+            readTVar scope.forking >>= check . (== 0)
+            readTVar scope.running
+        mapM_ (atomically . (`writeTVar` True) . (.stopping)) tasks
+        mapM_ (uninterruptibleCancel . (.thread)) tasks)
+
+-- | Fork a thread in a scope. When it ends the report is called in the
+-- thread itself with how, and nothing thrown at the thread interrupts
+-- it; a report must not block for long, since stopping the thread waits
+-- for it. In a scope that is ending nothing is forked, and
+-- 'ScopeEnding' is thrown.
+forkIn :: Scope -> (ThreadEnd -> IO ()) -> IO () -> IO Task
+forkIn scope report action = mask_ $ do
+    key <- atomically $ do
+        over <- readTVar scope.ending
+        when over (throwSTM ScopeEnding)
+        modifyTVar' scope.forking (+ 1)
+        stateTVar scope.forked (\n -> (n, n + 1))
+    stopping <- newTVarIO False
+    ended <- newTVarIO False
+    let run :: (forall b. IO b -> IO b) -> IO ()
+        run unmask = do
+            result <- try (unmask action)
+            uninterruptibleMask_ $ do
+                stopped <- atomically $ do
+                    writeTVar ended True
+                    modifyTVar' scope.running (Map.delete key)
+                    readTVar stopping
+                report $ case result of
+                    Right () -> Returned
+                    Left (e :: SomeException) -> case fromException e of
+                        Just (_ :: SomeAsyncException) | stopped -> Stopped
+                        _ -> Died (words' e)
+    thread <- asyncWithUnmask run
+        `onException` atomically (modifyTVar' scope.forking (subtract 1))
+    let task = Task { thread, stopping }
+    atomically $ do
+        modifyTVar' scope.forking (subtract 1)
+        gone <- readTVar ended
+        unless gone (modifyTVar' scope.running (Map.insert key task))
+    pure task
   where
     -- The exception's own words, without where it was thrown from.
     words' (SomeException inner) = T.pack (displayException inner)
 
--- | The threads now running in a scope.
-data Scope = Scope
-    { running :: TVar (Map Int (Async ()))
-    , forked :: TVar Int  -- ^ how many have been forked, for their keys
-    }
-
--- | A thread forked in a scope.
-newtype Task = Task (Async ())
-
--- | Run with a scope for threads. By the time this returns, every thread
--- forked in the scope has been cancelled and has ended.
-withScope :: (Scope -> IO a) -> IO a
-withScope = bracket (Scope <$> newTVarIO Map.empty <*> newTVarIO 0)
-    (\scope -> readTVarIO scope.running >>= mapM_ cancel)
-
--- | Fork a thread in a scope. When it ends the report is called in the
--- thread itself, masked, with how; a report must not block for long,
--- since stopping the thread waits for it.
-forkIn :: Scope -> (ThreadEnd -> IO ()) -> IO () -> IO Task
-forkIn scope report action = mask_ $ do
-    key <- atomically (stateTVar scope.forked (\n -> (n, n + 1)))
-    thread <- asyncWithUnmask $ \unmask -> do
-        end <- ending (unmask action)
-        -- The scope lists the thread by now, or will before it looks
-        -- again: the fork and the listing are under one mask.
-        atomically $ do
-            listed <- Map.member key <$> readTVar scope.running
-            check listed
-            modifyTVar' scope.running (Map.delete key)
-        report end
-    Task thread <$ atomically (modifyTVar' scope.running (Map.insert key thread))
-
--- | Cancel a task and wait until it has ended and its end is reported.
+-- | Stop a task and wait until it has ended and its end is reported.
 stopTask :: Task -> IO ()
-stopTask (Task thread) = cancel thread
+stopTask task = do
+    atomically (writeTVar task.stopping True)
+    cancel task.thread

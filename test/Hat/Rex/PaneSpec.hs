@@ -56,7 +56,7 @@ instance Arbitrary Events where
             , (\(code, reason) -> ClosedByServer Close { code, reason }) <$> elements
                 [ (4000, "block closed"), (1000, ""), (1013, "data reconnect required")
                 , (1001, "keepalive timeout"), (1011, "data provider failed") ] ])
-        , (5, ThreadEnded <$> elements [Returned, Died "boom", Cancelled])
+        , (5, ThreadEnded <$> elements [Returned, Died "boom", Stopped])
         , (2, Settled <$> choose (0, 8))
         , (5, RetryDue <$> choose (0, 8))
         , (1, pure Unshown) ])
