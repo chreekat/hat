@@ -3,6 +3,7 @@ module Hat.Rex.SessionSpec (spec) where
 import Data.Either (isLeft)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
+import Data.Text qualified as T
 import Data.Set qualified as Set
 import Test.Hspec
 import Test.Hspec.QuickCheck (prop)
@@ -65,6 +66,7 @@ next = \case
 data Told
     = Changed [Text]   -- ^ the window's panes are now these
     | Titled Text Text -- ^ a block's terminal has this title
+    | Closed Text      -- ^ a block the window does not show has closed
     | Lost             -- ^ an event about the session was too large to send
     deriving (Show)
 
@@ -72,57 +74,111 @@ data Told
 -- in turn: how many more of the server's events reach the client before
 -- the answer does, and how many of those the answer already takes into
 -- account. An answer never comes before an event it takes into account,
--- as on the one connection both travel.
+-- as on the one connection both travel. A block that has closed is not
+-- heard of again.
 data Play = Play [Told] [(Int, Int)]
     deriving (Show)
 
+-- | Whether no block is heard of after it closed, or closes while shown.
+possible :: [Told] -> Bool
+possible = go ["a", "b"] []
+  where
+    go shown gone = \case
+        [] -> True
+        Changed bs : rest -> not (any (`elem` gone) bs) && go bs gone rest
+        Titled b _ : rest -> b `notElem` gone && go shown gone rest
+        Closed b : rest -> b `notElem` shown && b `notElem` gone && go shown (b : gone) rest
+        Lost : rest -> go shown gone rest
+
 instance Arbitrary Play where
     arbitrary = Play
-        <$> listOf (frequency
-            [ (4, Changed <$> (take <$> choose (1, 4) <*> shuffle ["a", "b", "c", "d"]))
-            , (2, Titled <$> elements ["a", "b", "c", "d"] <*> elements ["sh", "vi", "top"])
-            , (1, pure Lost) ])
+        <$> sized (\n -> choose (0, n) >>= telling ["a", "b"] ["a", "b"] (0 :: Int))
         <*> listOf ((,) <$> choose (0, 4) <*> choose (0, 4))
+      where
+        -- Tell so many things more, of the blocks shown and those there are.
+        telling _ _ _ 0 = pure []
+        telling shown live made n = frequency $
+            [ (4, do
+                let new = "n" <> T.pack (show made)
+                bs <- take <$> choose (1, 4) <*> shuffle (new : live)
+                (Changed bs :) <$> telling bs (if new `elem` bs then new : live else live) (made + 1) (n - 1))
+            , (2, do
+                t <- Titled <$> elements live <*> elements ["sh", "vi", "top"]
+                (t :) <$> telling shown live made (n - 1))
+            , (1, (Lost :) <$> telling shown live made (n - 1)) ]
+            <> [ (2, do
+                    b <- elements hidden
+                    (Closed b :) <$> telling shown (filter (/= b) live) made (n - 1))
+               | let hidden = filter (`notElem` shown) live, not (null hidden) ]
     shrink (Play told lags) =
-        [ Play t lags | t <- shrinkList (const []) told ]
+        [ Play t lags | t <- shrinkList (const []) told, possible t ]
             <> [ Play told l | l <- shrinkList (\(a, b) -> [ (a', b') | (a', b') <- shrink (a, b), a' >= 0, b' >= 0 ]) lags ]
 
--- | Follow a play from 'start': the session at its end, with the view
--- and the titles of the view's blocks the server ends on.
-played :: Play -> (Session, View, Map.Map BlockId Text)
-played (Play told lags) = (go 0 Nothing lags (follow start), viewAfter n, titlesAtEnd)
+-- | How a play left a client.
+data Played = Played
+    { session :: Session
+    , streams :: Set.Set BlockId  -- ^ the streams opened and not closed
+    , faults :: [String]
+        -- ^ each stream opened while open, or closed while not
+    , lastView :: View  -- ^ the view the server ends on
+    , lastTitles :: Map.Map BlockId Text
+        -- ^ the titles the server ends on, of that view's blocks
+    }
+
+-- | Follow a play from 'start'.
+played :: Play -> Played
+played (Play told lags) = Played
+    { session, streams, faults = reverse faults, lastView = viewAfter n, lastTitles }
   where
+    (session, (streams, faults)) = case attached sid 10 start of
+        Right (s, es) -> go 0 Nothing lags s (carry (Set.empty, []) es)
+        Left e -> error (show e)
     n = length told
     -- The server's view once it has told the first so many things.
     viewAfter j = case [ bs | Changed bs <- take j told ] of
         [] -> start
         changes -> viewAt (3 + length changes) "w1" [window "w1" (map terminal (last changes))]
-    titlesAtEnd = Map.restrictKeys
+    lastTitles = Map.restrictKeys
         (Map.fromList [ (BlockId b, t) | Titled b t <- told ])
         (Set.fromList [ b.blockId | w <- (viewAfter n).windows, l <- w.layers, b <- l.blocks ])
     eventAt j = case told !! (j - 1) of
         Changed _ -> changed (viewAfter j).revision
         Titled b t -> SessionEvent sid (TitleChanged (BlockId b) t)
+        Closed b -> SessionEvent sid (BlockClosed (BlockId b))
         Lost -> EventDropped (Just sid)
+    -- The streams open once effects are carried out, and what was wrong
+    -- in them.
+    carry = foldl $ \(open, wrong) -> \case
+        OpenStream b
+            | b `Set.member` open -> (open, ("opened twice: " <> show b) : wrong)
+            | otherwise -> (Set.insert b open, wrong)
+        CloseStream b
+            | b `Set.member` open -> (Set.delete b open, wrong)
+            | otherwise -> (open, ("closed unopened: " <> show b) : wrong)
+        _ -> (open, wrong)
     -- At the j-th of the server's events, with the answer under way (when
     -- it comes, and what it takes into account) and the lags still unused.
-    go j answer ls s
+    go j answer ls s acc
         | Just (due, asOf) <- answer, due <= j || j >= n =
-            fetching j ls (applyView (10 + asOf) (viewAfter asOf) s)
-        | j >= n = s
-        | otherwise = case answer of
-            Just _ -> go (j + 1) answer ls (next (applyEvent (10 + j + 1) (eventAt (j + 1)) s))
-            Nothing -> fetching (j + 1) ls (applyEvent (10 + j + 1) (eventAt (j + 1)) s)
+            fetching j ls (applyView (10 + asOf) (viewAfter asOf) s) acc
+        | j >= n = (s, acc)
+        | otherwise =
+            let stepped = applyEvent (10 + j + 1) (eventAt (j + 1)) s
+            in case answer of
+                Just _ -> go (j + 1) answer ls (next stepped) (carry acc (effects stepped))
+                Nothing -> fetching (j + 1) ls stepped acc
     -- Take a step made with no answer under way: a fetch it calls for is
     -- answered after the next lag.
-    fetching j ls stepped
+    fetching j ls stepped acc
         | FetchView `elem` effects stepped =
             let (later, known) = case ls of
                     l : _ -> l
                     [] -> (0, 0)
                 due = min n (j + later)
-            in go j (Just (due, min due (j + known))) (drop 1 ls) (next stepped)
-        | otherwise = go j Nothing ls (next stepped)
+            in go j (Just (due, min due (j + known))) (drop 1 ls) (next stepped) acc'
+        | otherwise = go j Nothing ls (next stepped) acc'
+      where
+        acc' = carry acc (effects stepped)
 
 spec :: Spec
 spec = do
@@ -290,15 +346,22 @@ spec = do
                 with = viewAt 4 "w1" [window "w1" [terminal "a", terminal "b", terminal "c"]]
             paneTitles (next (applyView 12 with s1)) `shouldBe` Map.fromList [(BlockId "c", "top")]
 
+        it "is forgotten once its block has closed" $ do
+            let early = next (applyEvent 11 (SessionEvent sid (TitleChanged (BlockId "c") "top")) (follow start))
+            next (applyEvent 12 (SessionEvent sid (BlockClosed (BlockId "c"))) early) `shouldBe` follow start
+
         it "is not among the titles once its block has left the view" $ do
             let s1 = next (applyEvent 12 (changed 4) titled)
             paneTitles (next (applyView 12 (viewAt 4 "w1" [window "w1" [terminal "b"]]) s1))
                 `shouldBe` Map.empty
 
     describe "however the server's answers fall among its events" $
-        prop "the view and titles held at the end are the server's last" $ \told -> do
-            let (s, lastView, lastTitles) = played told
-            heldView s === lastView .&&. paneTitles s === lastTitles
+        prop "the view and titles held at the end are the server's last, the streams open its terminals'" $
+            \play -> do
+                let end = played play
+                    shown = Set.fromList [ b.blockId | w <- end.lastView.windows, b <- shownBlocks w ]
+                heldView end.session === end.lastView .&&. paneTitles end.session === end.lastTitles
+                    .&&. end.faults === [] .&&. end.streams === shown
 
     describe "the end of a session" $ do
         it "comes with its destruction, not another session's" $ do
