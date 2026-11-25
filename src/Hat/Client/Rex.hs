@@ -324,6 +324,7 @@ showSession server dialect control session0 effects0 early = withScope $ \scope 
             StopStream -> readIORef pane.streaming >>= mapM_ stopTask
             SettleAfter k wait -> after wait (tell (PaneSaid bid pane.opening (Settled k)))
             RetryAfter k wait -> after wait (tell (PaneSaid bid pane.opening (RetryDue k)))
+            DeadlineAfter k for wait -> after wait (tell (PaneSaid bid pane.opening (DeadlineDue k for)))
         -- Tell a pane what happened to it.
         happened bid pane event = do
             effects <- atomically (stateTVar pane.life (\l -> let (l', es) = step l event in (es, l')) <* touch)

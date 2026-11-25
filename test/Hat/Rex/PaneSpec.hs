@@ -24,8 +24,18 @@ run = mapAccumL step (fst opened)
 phaseAfter :: [PaneEvent] -> Phase
 phaseAfter = phaseOf . fst . run
 
+-- | What the events called for, the deadlines they set aside.
 effectsOf :: [PaneEvent] -> [PaneEffect]
-effectsOf = concat . snd . run
+effectsOf = concatMap undated . snd . run
+
+-- | What the last of the events called for, the deadlines it set aside.
+lastEffects :: [PaneEvent] -> [PaneEffect]
+lastEffects = undated . last . snd . run
+
+undated :: [PaneEffect] -> [PaneEffect]
+undated = filter $ \case
+    DeadlineAfter {} -> False
+    _ -> True
 
 closed :: Int -> Text -> PaneEvent
 closed code reason = ConnectionEnded (ClosedByServer Close { code = fromIntegral code, reason })
@@ -68,7 +78,7 @@ spec :: Spec
 spec = describe "Rex pane" $ do
     describe "a stream" $ do
         it "is started with the ticket asked for at the pane's opening" $ do
-            snd opened `shouldBe` [AskTicket]
+            undated (snd opened) `shouldBe` [AskTicket]
             effectsOf [TicketCame (RequestNo 3) ticket] `shouldBe` [StartStream (StreamNo 1) (RequestNo 3) ticket]
 
         it "is mirrored once welcomed and its snapshot has come" $ do
@@ -89,6 +99,41 @@ spec = describe "Rex pane" $ do
         it "says why" $
             paneView (fst (run [TicketRefused "block not found"]))
                 `shouldBe` ViewNotice "data.connect: block not found"
+
+    describe "a pane with nothing to show yet" $ do
+        let one = StreamNo 1
+            deadlines events = [ (k, wait, d) | DeadlineAfter k wait d <- concat (snd opened : snd (run events)) ]
+
+        it "has a deadline for its ticket, its welcome and its snapshot, each as the wait begins" $
+            deadlines mirroring `shouldBe`
+                [ (one, ForTicket, ticketDeadline), (one, ForWelcome, welcomeDeadline)
+                , (one, ForSnapshot, snapshotDeadline) ]
+
+        it "says that the server did not answer, when its ticket has not come by the deadline" $ do
+            let (s, effects) = run [DeadlineDue one ForTicket]
+            effects `shouldBe` [[]]
+            paneView s `shouldBe` ViewNotice "the Rex server did not answer data.connect within 30 s"
+
+        it "has its stream stopped and says why, when the welcome has not come by the deadline" $ do
+            let waiting = [TicketCame (RequestNo 3) ticket, DeadlineDue one ForWelcome]
+            last (snd (run waiting)) `shouldBe` [StopStream]
+            paneView (fst (run waiting)) `shouldBe` ViewNothing
+            paneView (fst (run (waiting <> [ThreadEnded Stopped])))
+                `shouldBe` ViewNotice "the pane's data connection was not welcomed within 10 s"
+
+        it "has its stream stopped and says why, when the snapshot has not come by the deadline" $ do
+            let waiting = [TicketCame (RequestNo 3) ticket, Welcomed, DeadlineDue one ForSnapshot]
+            last (snd (run waiting)) `shouldBe` [StopStream]
+            -- What the stream had said before it was stopped changes nothing.
+            paneView (fst (run (waiting <> [SnapshotCame, ThreadEnded Stopped])))
+                `shouldBe` ViewNotice "the pane's snapshot did not come within 300 s"
+
+        it "is not failed by a deadline for a wait that is over, or of an earlier stream" $ do
+            let late = [ DeadlineDue one wait | wait <- [ForTicket, ForWelcome, ForSnapshot] ]
+            run (mirroring <> late) `shouldBe` (fst (run mirroring), snd (run mirroring) <> [[], [], []])
+            let reasked = cutShort <> [RetryDue one]
+            lastEffects (reasked <> [DeadlineDue one ForTicket]) `shouldBe` []
+            phaseAfter (reasked <> [DeadlineDue one ForTicket]) `shouldBe` AwaitingTicket
 
     describe "the end of a connection" $ do
         let close code reason = ClosedByServer Close { code, reason }
@@ -124,14 +169,14 @@ spec = describe "Rex pane" $ do
     describe "a stream cut short after it began" $ do
         it "is asked for again after a wait, once its thread has ended" $ do
             effectsOf (mirroring <> [ConnectionEnded Lost]) `shouldNotContain` [RetryAfter (StreamNo 1) (Micros 100_000)]
-            last (snd (run cutShort)) `shouldBe` [RetryAfter (StreamNo 1) (Micros 100_000)]
-            last (snd (run (cutShort <> [RetryDue (StreamNo 1)]))) `shouldBe` [AskTicket]
+            lastEffects cutShort `shouldBe` [RetryAfter (StreamNo 1) (Micros 100_000)]
+            lastEffects (cutShort <> [RetryDue (StreamNo 1)]) `shouldBe` [AskTicket]
 
         it "keeps its terminal on show while it is asked for again" $
             paneView (fst (run cutShort)) `shouldBe` ViewTerminal Nothing Nothing
 
         it "is not asked for again by a wait that was for an earlier stream" $
-            last (snd (run (cutShort <> [RetryDue (StreamNo 0)]))) `shouldBe` []
+            lastEffects (cutShort <> [RetryDue (StreamNo 0)]) `shouldBe` []
 
         it "waits longer each time in a row, then rests on why the last ended" $ do
             let oneMore = [RetryDue (StreamNo 1), TicketCame (RequestNo 4) ticket, Welcomed, SnapshotCame, ConnectionEnded Lost, ThreadEnded Returned]
@@ -149,7 +194,7 @@ spec = describe "Rex pane" $ do
         it "counts from the first again once a stream has lasted" $ do
             let lasted = cutShort <> [RetryDue (StreamNo 1), TicketCame (RequestNo 4) ticket, Welcomed, SnapshotCame, Settled (StreamNo 2)
                     , ConnectionEnded Lost, ThreadEnded Returned]
-            last (snd (run lasted)) `shouldBe` [RetryAfter (StreamNo 2) (Micros 100_000)]
+            lastEffects lasted `shouldBe` [RetryAfter (StreamNo 2) (Micros 100_000)]
 
     describe "a stream refused" $ do
         it "is asked for again when the server still holds the client's last stream of the pane" $

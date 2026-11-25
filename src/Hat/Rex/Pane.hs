@@ -18,6 +18,7 @@ module Hat.Rex.Pane
     , ConnectionEnd (..)
     , PaneEffect (..)
     , StreamNo (..)
+    , Wait (..)
     , opened
     , step
     , threadRuns
@@ -28,6 +29,9 @@ module Hat.Rex.Pane
     , rejectOutcome
     , reopenDelays
     , settleDelay
+    , ticketDeadline
+    , welcomeDeadline
+    , snapshotDeadline
       -- * Drawing
     , PaneView (..)
     , paneView
@@ -36,7 +40,7 @@ module Hat.Rex.Pane
 import Data.Text (Text)
 import Data.Text qualified as T
 
-import Hat.Micros (Micros (..))
+import Hat.Micros (Micros (..), inSeconds, seconds)
 import Hat.Rex.Conn (Close (..))
 import Hat.Rex.Control (RequestNo)
 import Hat.Rex.Data (RejectReason (..), Ticket, rejectText)
@@ -51,12 +55,12 @@ data PaneState = PaneState
     , reopened :: Int
         -- ^ how many times in a row a stream has been asked for again
         -- with none since lasting 'settleDelay'
-    , stream :: StreamNo  -- ^ the stream running, or last run
+    , stream :: StreamNo  -- ^ the stream asked for, running, or last run
     }
     deriving (Eq, Show)
 
--- | Which of a pane's streams one is, counted from 1 as they are started;
--- 0 before the first.
+-- | Which of a pane's streams one is, counted from 1 as they are asked
+-- for.
 newtype StreamNo = StreamNo Int
     deriving (Eq, Ord, Show)
 
@@ -111,6 +115,8 @@ data PaneEvent
         -- closed
     | Settled StreamNo   -- ^ the wait 'SettleAfter' asked for, for that stream, is over
     | RetryDue StreamNo  -- ^ the wait 'RetryAfter' asked for, for that stream, is over
+    | DeadlineDue StreamNo Wait
+        -- ^ the wait 'DeadlineAfter' asked for, for that stream's wait, is over
     | Unshown       -- ^ the view no longer shows the pane
     deriving (Eq, Show)
 
@@ -130,13 +136,26 @@ data PaneEffect
     | StopStream  -- ^ stop the stream's thread
     | SettleAfter StreamNo Micros  -- ^ say 'Settled' for that stream after so long
     | RetryAfter StreamNo Micros   -- ^ say 'RetryDue' for that stream after so long
+    | DeadlineAfter StreamNo Wait Micros
+        -- ^ say 'DeadlineDue' for that stream's wait after so long
+    deriving (Eq, Show)
+
+-- | Something a pane waits for from the server with nothing to show
+-- meanwhile.
+data Wait
+    = ForTicket    -- ^ the answer to @data.connect@
+    | ForWelcome   -- ^ the data connection, and the answer to its hello
+    | ForSnapshot  -- ^ the whole of the terminal's snapshot
     deriving (Eq, Show)
 
 -- | A pane the view has begun to show.
 opened :: (PaneState, [PaneEffect])
-opened =
-    ( PaneState { phase = AwaitingTicket, screen = NoScreen, reopened = 0, stream = StreamNo 0 }
-    , [AskTicket] )
+opened = asking PaneState
+    { phase = AwaitingTicket, screen = NoScreen, reopened = 0, stream = StreamNo 1 }
+
+-- | Ask for the ticket of a pane's stream.
+asking :: PaneState -> (PaneState, [PaneEffect])
+asking s = (s { phase = AwaitingTicket }, [AskTicket, DeadlineAfter s.stream ForTicket ticketDeadline])
 
 -- | Whether a pane's stream had given its snapshot.
 data Began = BeforeSnapshot | AfterSnapshot
@@ -189,6 +208,22 @@ reopenDelays = map Micros [100_000, 200_000, 400_000, 800_000, 1_600_000]
 settleDelay :: Micros
 settleDelay = Micros 10_000_000
 
+-- | How long the answer to @data.connect@ is waited for: as long as the
+-- server lets the slowest of its requests run.
+ticketDeadline :: Micros
+ticketDeadline = seconds 30
+
+-- | How long a data connection is given to open and welcome its client:
+-- twice what the server gives a client for its half of the handshake.
+welcomeDeadline :: Micros
+welcomeDeadline = seconds 10
+
+-- | How long a snapshot is given to come whole. A terminal with a deep
+-- scrollback has one of tens of megabytes, and 32 MB at 1 Mbit/s take
+-- over four minutes.
+snapshotDeadline :: Micros
+snapshotDeadline = seconds 300
+
 -- | Take what happened to a pane.
 --
 -- What comes too late to matter changes nothing: anything at all once the
@@ -196,6 +231,11 @@ settleDelay = Micros 10_000_000
 -- it was for is past, and what a stream said before its end was decided.
 -- A stream that says something out of turn is stopped, and fails the
 -- pane.
+--
+-- A pane with nothing to show waits only so long for the server: a
+-- ticket, a welcome or a snapshot that has not come by its deadline fails
+-- the pane, its stream stopped, as every end before the snapshot does.
+-- Nothing then suggests that asking again would be answered.
 step :: PaneState -> PaneEvent -> (PaneState, [PaneEffect])
 step s event = case s.phase of
     Dropped -> still
@@ -203,14 +243,18 @@ step s event = case s.phase of
         Unshown -> (s { phase = Dropped }, [ StopStream | threadRuns s.phase ])
 
         TicketCame n ticket -> case s.phase of
-            AwaitingTicket -> (s { phase = Handshaking, stream = next }, [StartStream next n ticket])
+            AwaitingTicket ->
+                ( s { phase = Handshaking }
+                , [StartStream s.stream n ticket, DeadlineAfter s.stream ForWelcome welcomeDeadline] )
             _ -> still
         TicketRefused why -> case s.phase of
             AwaitingTicket -> rest (Failed ("data.connect: " <> why))
             _ -> still
 
         Welcomed -> said "it was welcomed" $ \case
-            Handshaking -> Just (to AwaitingSnapshot)
+            Handshaking -> Just
+                ( s { phase = AwaitingSnapshot }
+                , [DeadlineAfter s.stream ForSnapshot snapshotDeadline] )
             _ -> Nothing
         Refused why -> said "it was refused" $ \case
             Handshaking -> Just (finishing (rejectOutcome why))
@@ -250,14 +294,25 @@ step s event = case s.phase of
             Mirroring | n == s.stream -> (s { reopened = 0 }, [])
             _ -> still
         RetryDue n -> case s.phase of
-            Retrying _ | n == s.stream -> (s { phase = AwaitingTicket }, [AskTicket])
+            Retrying _ | n == s.stream -> asking s { stream = next }
             _ -> still
+        DeadlineDue n wait | n /= s.stream -> still
+                           | otherwise -> case (wait, s.phase) of
+            (ForTicket, AwaitingTicket) -> rest . Failed $
+                "the Rex server did not answer data.connect within " <> inSeconds ticketDeadline
+            (ForWelcome, Handshaking) -> overdue $
+                "the pane's data connection was not welcomed within " <> inSeconds welcomeDeadline
+            (ForSnapshot, AwaitingSnapshot) -> overdue $
+                "the pane's snapshot did not come within " <> inSeconds snapshotDeadline
+            (ForTicket, _) -> still
+            (ForWelcome, _) -> still
+            (ForSnapshot, _) -> still
   where
     still = (s, [])
     next = case s.stream of StreamNo k -> StreamNo (k + 1)
-    to phase = (s { phase }, [])
-    rest = to
-    finishing outcome = to (Finishing outcome)
+    rest phase = (s { phase }, [])
+    finishing outcome = rest (Finishing outcome)
+    overdue why = (s { phase = Finishing (StreamFailed why) }, [StopStream])
     -- Take what a stream's thread said, by what it means in the phases
     -- it can be said in.
     said what expected = case expected s.phase of
