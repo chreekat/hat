@@ -163,7 +163,8 @@ owner gave it and is clipped or padded to its place.
 - `Hat.Rex.Session` is the client's state as a pure machine: it takes the
   server's events and views and says what to do (fetch the view, open or
   close a pane's stream). The view is only ever replaced whole by a newer
-  revision; events say that it changed, not how.
+  revision; events say that it changed, not how. A view asked for and not
+  answered within 30 s ends the attach with an error.
 - `Hat.Rex.Layout` turns a window's split tree, given in fractions, into
   cell rectangles with exactly one border cell between the sides of a
   split. `Hat.Rex.Compose` draws the frame from those with the scene,
@@ -177,7 +178,12 @@ owner gave it and is clipped or padded to its place.
   can end. A stream is asked for again only when it had given its snapshot
   or was refused as still held, a bounded number of times in a row with a
   growing wait; the count starts over once a stream has lasted. A pane at
-  rest always draws why.
+  rest always draws why. A pane with nothing to show waits only so long:
+  30 s for its ticket, 10 s for its data connection's welcome, 300 s for
+  its snapshot. Past a deadline its stream is stopped and the pane fails,
+  saying which wait it was; it is not asked for again.
+- Text from the server is drawn, and written to standard error, only as a
+  `Hat.Printable`, which nothing but the sanitiser makes.
 - `Hat.Client.Rex` is the shell around them, and decides nothing. One
   thread follows the session: it takes the server's messages and what
   every other thread says, steps the two machines and carries out what
@@ -188,8 +194,9 @@ owner gave it and is clipped or padded to its place.
   (`Emulator.fromSnapshot`) and fed the stream as it is
   (`Emulator.feedMirror`). The control reader, the stream threads and the
   waits all run in one `Hat.Scope`: none outlives the attach, and each
-  one's end, an exception included, reaches the follower as a value. The
-  control connection is not resumed, so losing it ends the attach.
+  one's end reaches the follower as a value that tells a stop the
+  follower asked for from a death of any other cause. The control
+  connection is not resumed, so losing it ends the attach.
 - Rex endpoints are a transport decision apart from hat's own wire, which
   stays Unix-socket only. Today a Rex endpoint is a Unix socket too, spoken
   to through the `websockets` library; a `wss://` endpoint would add a TLS
