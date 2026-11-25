@@ -272,7 +272,7 @@ data MirroredPane = MirroredPane
 -- threads included.
 data Inbox
     = ServerSaid ServerMessage
-    | ControlEnded ExitReason
+    | AttachEnded ExitReason
     | PaneSaid BlockId Int PaneEvent  -- ^ to the pane of that block and opening
     | PaneBorn BlockId Int StreamNo Emulator
         -- ^ to the pane of that block and opening: that stream's
@@ -313,7 +313,11 @@ showSession server dialect control session0 effects0 early = withScope $ \scope 
             n <- atomicModifyIORef' requests (\(RequestNo k) -> (RequestNo (k + 1), RequestNo (k + 1)))
             modifyIORef' awaited (Map.insert (requestId n) (expecting n))
             sendControl control (request n call)
-        after (Micros wait) what = void (forkIn scope (\_ -> pure ()) (threadDelay wait >> what))
+        after (Micros wait) what = void (forkIn scope waitEnded (threadDelay wait >> what))
+        waitEnded = \case
+            Died why -> tell (AttachEnded (refuse ("a wait of the attach failed: " <> printable why)))
+            Returned -> pure ()
+            Stopped -> pure ()
         -- Carry out what a pane's life calls for.
         act bid pane = \case
             AskTicket -> ask (dataConnect sid bid) (AwaitTicket bid pane.opening)
@@ -368,7 +372,7 @@ showSession server dialect control session0 effects0 early = withScope $ \scope 
                     Right ticket -> TicketCame n ticket
                 pure (Step s [])
         follow s = atomically (readTQueue inbox) >>= \case
-            ControlEnded why -> pure why
+            AttachEnded why -> pure why
             PaneSaid bid opening event -> toPane bid opening Nothing event >> follow s
             PaneBorn bid opening k emu -> toPane bid opening (Just (k, emu)) SnapshotCame >> follow s
             AnswerOverdue n -> advance (unanswered n s)
@@ -384,14 +388,15 @@ showSession server dialect control session0 effects0 early = withScope $ \scope 
                 follow s
         reader = recvControl control >>= \case
             GotText bs -> case decodeServerMessage bs of
-                Left e -> tell (ControlEnded (refuse ("unreadable Rex message: " <> printable e)))
+                Left e -> tell (AttachEnded (refuse ("unreadable Rex message: " <> printable e)))
                 Right msg -> tell (ServerSaid msg) >> reader
             GotBinary _ -> reader
-            other -> tell (ControlEnded (ended other))
+            other -> tell (AttachEnded (ended other))
         -- The reader says for itself why the connection ended; an end it
         -- did not see coming is said for it.
         readerEnded = \case
-            Died why -> tell (ControlEnded (refuse ("reading the Rex server's messages failed: " <> printable why)))
+            Died why -> tell . AttachEnded . refuse $
+                "reading the Rex server's messages failed: " <> printable why
             Returned -> pure ()
             Stopped -> pure ()
         keys st = do
