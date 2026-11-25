@@ -13,6 +13,7 @@ module Hat.Rex.Pane
     , Screen (..)
     , Program (..)
     , phaseOf
+    , terminalOf
       -- * Stepping
     , PaneEvent (..)
     , ConnectionEnd (..)
@@ -83,9 +84,9 @@ data Phase
 -- earlier one.
 data Screen
     = NoScreen
-    | Screen (Maybe Theme) Program
-        -- ^ with the default colours and the word of its program its
-        -- stream last gave
+    | Screen StreamNo (Maybe Theme) Program
+        -- ^ the one born of that stream's snapshot, with the default
+        -- colours and the word of its program the stream last gave
     deriving (Eq, Show)
 
 -- | The program in a terminal.
@@ -96,6 +97,12 @@ data Program
 
 phaseOf :: PaneState -> Phase
 phaseOf s = s.phase
+
+-- | The stream whose terminal a pane has to draw.
+terminalOf :: PaneState -> Maybe StreamNo
+terminalOf s = case s.screen of
+    NoScreen -> Nothing
+    Screen k _ _ -> Just k
 
 -- | Something that happened to a pane.
 data PaneEvent
@@ -264,7 +271,7 @@ step s event = case s.phase of
             _ -> Nothing
         SnapshotCame -> said "its snapshot came" $ \case
             AwaitingSnapshot -> Just
-                ( s { phase = Mirroring, screen = Screen Nothing Running }
+                ( s { phase = Mirroring, screen = Screen s.stream Nothing Running }
                 , [SettleAfter s.stream settleDelay] )
             _ -> Nothing
         SnapshotUndecodable why -> said "its snapshot could not be read" $ \case
@@ -334,9 +341,9 @@ step s event = case s.phase of
         [] -> rest (Failed (why <> "; asking for it again did not help"))
     told news = \case
         NoScreen -> NoScreen
-        Screen theme program -> case news of
-            NewTheme t -> Screen (Just t) program
-            ProgramExited code -> Screen theme (Gone code)
+        Screen k theme program -> case news of
+            NewTheme t -> Screen k (Just t) program
+            ProgramExited code -> Screen k theme (Gone code)
 
 -- | Whether a stream's thread runs in a phase.
 threadRuns :: Phase -> Bool
@@ -369,10 +376,10 @@ paneView :: PaneState -> PaneView
 paneView s = case (s.phase, s.screen) of
     (Failed why, _) -> ViewNotice why
     (Over why, NoScreen) -> ViewNotice why
-    (Over why, Screen theme _) -> ViewTerminal theme (Just why)
+    (Over why, Screen _ theme _) -> ViewTerminal theme (Just why)
     (Retrying why, NoScreen) -> ViewNotice (why <> "; asking for it again")
     (_, NoScreen) -> ViewNothing
-    (_, Screen theme program) -> ViewTerminal theme $ case program of
+    (_, Screen _ theme program) -> ViewTerminal theme $ case program of
         Running -> Nothing
         Gone (Just code) -> Just ("Pane is dead (status " <> T.pack (show code) <> ")")
         Gone Nothing -> Just "Pane is dead"

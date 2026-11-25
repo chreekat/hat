@@ -392,6 +392,21 @@ spec = describe "Rex pane" $ do
         it "keeps its terminal on show while it is asked for again" $
             paneView (fst (run cutShort)) `shouldBe` ViewTerminal Nothing Nothing
 
+        it "shows the terminal of the stream whose snapshot came last" $ do
+            let reasked = cutShort <> [RetryDue (StreamNo 1), TicketCame (RequestNo 4) ticket, Welcomed]
+            terminalOf (fst opened) `shouldBe` Nothing
+            terminalOf (fst (run reasked)) `shouldBe` Just (StreamNo 1)
+            terminalOf (fst (run (reasked <> [SnapshotCame]))) `shouldBe` Just (StreamNo 2)
+            -- A snapshot that came as its stream was stopped is not shown.
+            terminalOf (fst (run (reasked <> [DeadlineDue (StreamNo 2) ForSnapshot, SnapshotCame])))
+                `shouldBe` Just (StreamNo 1)
+
+        it "forgets the last stream's colours and its program's end when a new snapshot comes" $ do
+            let dead = mirroring <> [News (ProgramExited Nothing), ConnectionEnded Lost, ThreadEnded Returned]
+            paneView (fst (run dead)) `shouldBe` ViewTerminal Nothing (Just "Pane is dead")
+            paneView (fst (run (dead <> [RetryDue (StreamNo 1), TicketCame (RequestNo 4) ticket, Welcomed, SnapshotCame])))
+                `shouldBe` ViewTerminal Nothing Nothing
+
         it "is not asked for again by a wait that was for an earlier stream" $
             lastEffects (cutShort <> [RetryDue (StreamNo 0)]) `shouldBe` []
 

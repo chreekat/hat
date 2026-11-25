@@ -263,8 +263,7 @@ data MirroredPane = MirroredPane
         -- is closed
     , life :: TVar PaneState
     , terminal :: TVar (Maybe Emulator)
-        -- ^ the terminal its latest stream to give a snapshot was born
-        -- with
+        -- ^ the terminal of the stream 'terminalOf' its life names
     , streaming :: IORef (Maybe Task)  -- ^ its latest stream's thread
     }
 
@@ -275,6 +274,9 @@ data Inbox
     = ServerSaid ServerMessage
     | ControlEnded ExitReason
     | PaneSaid BlockId Int PaneEvent  -- ^ to the pane of that block and opening
+    | PaneBorn BlockId Int StreamNo Emulator
+        -- ^ to the pane of that block and opening: that stream's
+        -- snapshot came, and the terminal born of it
     | AnswerOverdue AskNo
 
 -- | What a request under way will be answered with.
@@ -315,10 +317,11 @@ showSession server dialect control session0 effects0 early = withScope $ \scope 
         -- Carry out what a pane's life calls for.
         act bid pane = \case
             AskTicket -> ask (dataConnect sid bid) (AwaitTicket bid pane.opening)
-            StartStream _ n ticket -> do
+            StartStream k n ticket -> do
                 let say = tell . PaneSaid bid pane.opening
+                    born = tell . PaneBorn bid pane.opening k
                 task <- forkIn scope (say . ThreadEnded) $
-                    mirrorStream server (atomically touch) say pane.terminal bid n ticket
+                    mirrorStream server (atomically touch) say born bid n ticket
                 writeIORef pane.streaming (Just task)
             -- Waits for the stream's connection to be closed: the server
             -- gives a client one stream of a block at a time.
@@ -326,13 +329,20 @@ showSession server dialect control session0 effects0 early = withScope $ \scope 
             SettleAfter k wait -> after wait (tell (PaneSaid bid pane.opening (Settled k)))
             RetryAfter k wait -> after wait (tell (PaneSaid bid pane.opening (RetryDue k)))
             DeadlineAfter k for wait -> after wait (tell (PaneSaid bid pane.opening (DeadlineDue k for)))
-        -- Tell a pane what happened to it.
-        happened bid pane event = do
-            effects <- atomically (stateTVar pane.life (\l -> let (l', es) = step l event in (es, l')) <* touch)
+        -- Tell a pane what happened to it. The terminal born of a
+        -- stream's snapshot becomes the pane's in the step that makes
+        -- the pane's screen that stream's.
+        happened bid pane born event = do
+            effects <- atomically $ do
+                (life, effects) <- (`step` event) <$> readTVar pane.life
+                writeTVar pane.life life
+                forM_ born $ \(k, emu) ->
+                    when (terminalOf life == Just k) (writeTVar pane.terminal (Just emu))
+                effects <$ touch
             mapM_ (act bid pane) effects
-        toPane bid opening event = do
+        toPane bid opening born event = do
             current <- Map.lookup bid <$> readTVarIO panes
-            forM_ current $ \pane -> when (pane.opening == opening) (happened bid pane event)
+            forM_ current $ \pane -> when (pane.opening == opening) (happened bid pane born event)
         perform = \case
             FetchView -> ask (sessionView sid) (const AwaitView)
             ListSessions -> ask sessionList (const AwaitSessions)
@@ -343,7 +353,7 @@ showSession server dialect control session0 effects0 early = withScope $ \scope 
                 mapM_ (act bid pane) (snd opened)
             CloseStream bid -> do
                 gone <- atomically (stateTVar panes (\m -> (Map.lookup bid m, Map.delete bid m)))
-                forM_ gone (\pane -> happened bid pane Unshown)
+                forM_ gone (\pane -> happened bid pane Nothing Unshown)
             ExpectAnswer n wait -> after wait (tell (AnswerOverdue n))
         -- Take a response: how the session steps.
         answer s r = atomicModifyIORef' awaited (\m -> (Map.delete r.id m, Map.lookup r.id m)) >>= \case
@@ -353,13 +363,14 @@ showSession server dialect control session0 effects0 early = withScope $ \scope 
                 Right v -> applyView r.seq v s
             Just AwaitSessions -> pure (applySessions (r.result >>= decodeSessionList) s)
             Just (AwaitTicket bid opening n) -> do
-                toPane bid opening $ case r.result >>= decodeTicket >>= ticketFromText of
+                toPane bid opening Nothing $ case r.result >>= decodeTicket >>= ticketFromText of
                     Left why -> TicketRefused why
                     Right ticket -> TicketCame n ticket
                 pure (Step s [])
         follow s = atomically (readTQueue inbox) >>= \case
             ControlEnded why -> pure why
-            PaneSaid bid opening event -> toPane bid opening event >> follow s
+            PaneSaid bid opening event -> toPane bid opening Nothing event >> follow s
+            PaneBorn bid opening k emu -> toPane bid opening (Just (k, emu)) SnapshotCame >> follow s
             AnswerOverdue n -> advance (unanswered n s)
             ServerSaid (EventMessage at ev) -> advance (applyEvent at ev s)
             ServerSaid (ResponseMessage r) -> answer s r >>= advance
@@ -448,13 +459,14 @@ currentFrame statusMemo sz shown panes = do
 -- ticket, mirror what comes into a terminal of its own, and say each
 -- thing that happens to the pane. It decides nothing: it returns when the
 -- connection has ended or cannot be followed, having said which. The
--- first action is called whenever the terminal has changed. The number is
--- that of the request the ticket answered, which names the stream's
--- record.
+-- first action is called whenever the terminal has changed, and the third
+-- with the terminal born of the snapshot, in place of saying that the
+-- snapshot came. The number is that of the request the ticket answered,
+-- which names the stream's record.
 mirrorStream
-    :: Server -> IO () -> (PaneEvent -> IO ()) -> TVar (Maybe Emulator) -> BlockId -> RequestNo -> Ticket
+    :: Server -> IO () -> (PaneEvent -> IO ()) -> (Emulator -> IO ()) -> BlockId -> RequestNo -> Ticket
     -> IO ()
-mirrorStream server touch say terminal bid n ticket =
+mirrorStream server touch say born bid n ticket =
     withLog server.logDir (name <> ".bin") $ \bytes ->
     withLog server.logDir (name <> ".jsonl") $ \events ->
     (>>= either (say . HandshakeBroken) pure) .
@@ -496,8 +508,7 @@ mirrorStream server touch say terminal bid n ticket =
                                 more >>= either (say . ConnectionEnded) (follow emu carry')
                     Emu.fromSnapshot historyLimit chunk >>= \case
                         Right (emu, leftover) -> do
-                            atomically (writeTVar terminal (Just emu))
-                            say SnapshotCame
+                            born emu
                             follow emu noCarry leftover
                         Left e -> readIORef end >>= say . maybe (SnapshotUndecodable e) ConnectionEnded
             GotText _ -> say (HandshakeBroken "the Rex server answered the data handshake with text")
