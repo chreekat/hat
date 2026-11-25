@@ -14,12 +14,15 @@ module Hat.Rex.Session
     , heldView
     , paneTitles
     , Effect (..)
+    , AskNo (..)
+    , answerDeadline
     , Step (..)
     , attached
     , applyEvent
     , applyView
     , viewFailed
     , applySessions
+    , unanswered
     ) where
 
 import Data.List (find, nub, (\\))
@@ -29,6 +32,7 @@ import Data.Maybe (listToMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 
+import Hat.Micros (Micros, inSeconds, seconds)
 import Hat.Rex.Control
 import Hat.Rex.View
 
@@ -64,8 +68,14 @@ data Session = Session
         -- ^ why the view could not be fetched, while it is being found
         -- out whether the session is still there
     , mirrored :: [BlockId]  -- ^ the panes whose streams are asked for
+    , asked :: AskNo         -- ^ the last thing asked of the server
     }
     deriving (Eq, Show)
+
+-- | Which of the things a session's follower asks of the server one is,
+-- counted from 1; 0 before the first.
+newtype AskNo = AskNo Int
+    deriving (Eq, Ord, Show)
 
 -- | Whether the view is being asked for.
 data Fetch = Settled | Fetching
@@ -91,6 +101,8 @@ data Effect
     | ListSessions          -- ^ ask which sessions the server has
     | OpenStream BlockId    -- ^ start mirroring a pane's terminal
     | CloseStream BlockId   -- ^ stop mirroring it
+    | ExpectAnswer AskNo Micros
+        -- ^ say 'unanswered' for that asking after so long
     deriving (Eq, Show)
 
 -- | Where a session stands after something the server said.
@@ -110,7 +122,7 @@ attached sid at view = case (view.activeWindow, activeWindowOf view) of
     (Just _, Just _) -> Right (streams Session
         { sessionId = sid, view, titles = Map.empty
         , covered = at, heard = view.revision, droppedAt = 0
-        , fetch = Settled, unfetched = Nothing, mirrored = [] })
+        , fetch = Settled, unfetched = Nothing, mirrored = [], asked = AskNo 0 })
 
 -- | Take an event, with its place among the connection's events. One the
 -- view already takes into account changes nothing, and neither does one
@@ -151,7 +163,7 @@ applyView at view s = case (held.view.activeWindow, activeWindowOf held.view) of
 -- told yet: whether it is still there is asked before anything is made
 -- of the failure.
 viewFailed :: Text -> Session -> Step
-viewFailed why s = Step s { fetch = Settled, unfetched = Just why } [ListSessions]
+viewFailed why s = asking ListSessions s { fetch = Settled, unfetched = Just why }
 
 -- | Take the sessions the server has, or why it would not say. After a
 -- view's fetch failed, a session no longer among them is over, and one
@@ -163,6 +175,30 @@ applySessions listed s = case s.unfetched of
         Right sessions | all (\e -> e.sessionId /= s.sessionId) sessions -> SessionOver
         _ -> SessionBroken ("session.view: " <> why)
 
+-- | How long an answer is waited for: as long as the server lets the
+-- slowest of its requests run.
+answerDeadline :: Micros
+answerDeadline = seconds 30
+
+-- | Take the end of the wait for an answer. A session whose view, or
+-- whose server's sessions, were last asked for by that asking and have
+-- not come cannot be followed.
+unanswered :: AskNo -> Session -> Step
+unanswered n s
+    | n /= s.asked = Step s []
+    | s.fetch == Fetching = silent "session.view"
+    | Just _ <- s.unfetched = silent "session.list"
+    | otherwise = Step s []
+  where
+    silent method = SessionBroken $
+        "the Rex server did not answer " <> method <> " within " <> inSeconds answerDeadline
+
+-- | Ask something of the server, with a deadline for its answer.
+asking :: Effect -> Session -> Step
+asking what s = Step s { asked = n } [what, ExpectAnswer n answerDeadline]
+  where
+    n = case s.asked of AskNo k -> AskNo (k + 1)
+
 missingWindow :: Text
 missingWindow = "the session's active window is not in its view"
 
@@ -170,7 +206,7 @@ missingWindow = "the session's active window is not in its view"
 -- is not already being asked for.
 refetch :: Session -> Step
 refetch s
-    | stale && s.fetch == Settled = Step s { fetch = Fetching } [FetchView]
+    | stale && s.fetch == Settled = asking FetchView s { fetch = Fetching }
     | otherwise = Step s []
   where
     stale = s.heard > s.view.revision || s.droppedAt > s.covered

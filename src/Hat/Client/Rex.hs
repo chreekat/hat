@@ -275,6 +275,7 @@ data Inbox
     = ServerSaid ServerMessage
     | ControlEnded ExitReason
     | PaneSaid BlockId Int PaneEvent  -- ^ to the pane of that block and opening
+    | AnswerOverdue AskNo
 
 -- | What a request under way will be answered with.
 data Awaited
@@ -343,6 +344,7 @@ showSession server dialect control session0 effects0 early = withScope $ \scope 
             CloseStream bid -> do
                 gone <- atomically (stateTVar panes (\m -> (Map.lookup bid m, Map.delete bid m)))
                 forM_ gone (\pane -> happened bid pane Unshown)
+            ExpectAnswer n wait -> after wait (tell (AnswerOverdue n))
         -- Take a response: how the session steps.
         answer s r = atomicModifyIORef' awaited (\m -> (Map.delete r.id m, Map.lookup r.id m)) >>= \case
             Nothing -> pure (Step s [])
@@ -358,6 +360,7 @@ showSession server dialect control session0 effects0 early = withScope $ \scope 
         follow s = atomically (readTQueue inbox) >>= \case
             ControlEnded why -> pure why
             PaneSaid bid opening event -> toPane bid opening event >> follow s
+            AnswerOverdue n -> advance (unanswered n s)
             ServerSaid (EventMessage at ev) -> advance (applyEvent at ev s)
             ServerSaid (ResponseMessage r) -> answer s r >>= advance
             ServerSaid _ -> follow s

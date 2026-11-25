@@ -53,7 +53,8 @@ followed msgs = go Nothing [] [] [ m | (ServerToClient, v) <- msgs, Right m <- [
         FetchView -> [AskedView]
         OpenStream b -> [AskedStream b]
         ListSessions -> []
-        CloseStream _ -> []) effects
+        CloseStream _ -> []
+        ExpectAnswer _ _ -> []) effects
     go Nothing held acc = \case
         [] -> Left "the transcript holds no attach"
         EventMessage at ev : rest -> go Nothing ((at, ev) : held) acc rest

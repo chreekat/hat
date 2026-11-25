@@ -48,9 +48,12 @@ atRevision revision v = viewAt revision "w1" v.windows
 changed :: Int -> Event
 changed = SessionEvent sid . ViewChanged
 
+-- | What a step calls for, the deadlines it sets aside.
 effects :: Step -> [Effect]
 effects = \case
-    Step _ es -> es
+    Step _ es -> filter (\case
+        ExpectAnswer {} -> False
+        _ -> True) es
     other -> error (show other)
 
 next :: Step -> Session
@@ -238,6 +241,25 @@ spec = do
 
         it "is the session's end when its destruction is told first" $
             applyEvent 12 (SessionDestroyed sid) failing `shouldBe` SessionOver
+
+    describe "an answer that does not come by its deadline" $ do
+        let asked = applyEvent 11 (changed 4) (follow start)
+            failing = viewFailed "session not found" (next asked)
+
+        it "is waited for from when it is asked for" $ do
+            asked `shouldBe` Step (next asked) [FetchView, ExpectAnswer (AskNo 1) answerDeadline]
+            failing `shouldBe` Step (next failing) [ListSessions, ExpectAnswer (AskNo 2) answerDeadline]
+
+        it "ends the attach, saying what the server did not answer" $ do
+            unanswered (AskNo 1) (next asked)
+                `shouldBe` SessionBroken "the Rex server did not answer session.view within 30 s"
+            unanswered (AskNo 2) (next failing)
+                `shouldBe` SessionBroken "the Rex server did not answer session.list within 30 s"
+
+        it "is nothing once the answer has come, or when a later asking is waited for" $ do
+            let answered = next (applyView 11 (atRevision 4 start) (next asked))
+            unanswered (AskNo 1) answered `shouldBe` Step answered []
+            unanswered (AskNo 1) (next failing) `shouldBe` Step (next failing) []
 
     describe "a dropped event" $ do
         let dropped = EventDropped . Just
