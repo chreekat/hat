@@ -65,7 +65,7 @@ import Hat.Server.Render (Frame, blankFrame, diffFrame, fullRedraw, paintDefault
 import Hat.Server.View (framePeriod)
 import Hat.Term.Caps (TtyTerm, createTerm)
 import Hat.Term.Cell (Cell)
-import Hat.Term.Emulator (Emulator, Screen (..))
+import Hat.Term.Emulator (Emulator)
 import Hat.Term.Emulator qualified as Emu
 import Hat.Term.Pty (sigWinch)
 import Hat.Transport.Socket (ConnectFailure (..), connectTo)
@@ -258,9 +258,7 @@ paneContent block view screen
 -- | A pane being mirrored.
 data MirroredPane = MirroredPane
     { opening :: Int
-        -- ^ which opening of a pane this is, of all the attach has made:
-        -- what is said to a pane names it, and is dropped once the pane
-        -- is closed
+        -- ^ which opening of a pane this is, of all the attach has made
     , life :: TVar PaneState
     , terminal :: TVar (Maybe Emulator)
         -- ^ the terminal of the stream 'terminalOf' its life names
