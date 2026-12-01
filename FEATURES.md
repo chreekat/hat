@@ -245,6 +245,17 @@ Tmux-resurrect-equivalent save/restore — and a future native `hat save` /
   following splits, closes, zoom, focus and window switches made elsewhere.
   Read-only so far: nothing typed reaches a pane (`C-b d` or `q` detaches),
   and panes keep the sizes their Rex owner gave them.
+- **Typed JSON API** under the tmux command language (`hat api
+  list/describe/call`), for scripts and agents. Stage 1 is read-only
+  (`server.status`, `session.list`, `session.view`) on the existing command
+  path, so no wire change; stage 2 adds sequenced events (`hat api connect`,
+  one new intent tag). Also the substrate for serving Rex clients, below.
+  Design: `~/Syncthing/PhoneFiles/org/Projects/HatRex/typed-api-events.md`.
+- **Hat as a Rex server** (the headscale role): Rex clients attach to hat.
+  Needs a WebSocket listener, Rex-shaped methods over hat operations, a pty
+  byte tap plus snapshot encode, and durable ids. rex-rune (Linux, MIT) is
+  the test client; Rex.app needs a Mac. Notes in
+  `~/Syncthing/PhoneFiles/org/Projects/HatRex/`.
 
 ## Explicitly *not* P0/P1 for me
 
