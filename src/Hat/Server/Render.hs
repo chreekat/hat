@@ -311,14 +311,18 @@ rowOps r oldRow newRow = runsToOps r newRow eff
         Continuation -> False
     colWidth c = maybe 1 cellWidth (newRow V.!? c)
 
--- Group consecutive changed cells with equal style into single Puts.
+-- Group consecutive changed cells with equal style into single Puts. A
+-- continuation cell has no text of its own to place or to style: it never
+-- starts a run and never ends one, so the cells after it are written at
+-- their own columns.
 runsToOps :: Int -> V.Vector Cell -> VU.Vector Bool -> [DrawOp]
 runsToOps r row changed = go 0
   where
     n = V.length row
+    continuation c = (row V.! c).content == Continuation
     go c
         | c >= n = []
-        | not (changed VU.! c) = go (c + 1)
+        | not (changed VU.! c) || continuation c = go (c + 1)
         | otherwise =
             let st = (row V.! c).style
                 runEnd = findRunEnd c st
@@ -327,7 +331,7 @@ runsToOps r row changed = go 0
             in Put Pos { row = r, col = c } st txt : go runEnd
     findRunEnd c st
         | c >= n = c
-        | changed VU.! c && (row V.! c).style == st = findRunEnd (c + 1) st
+        | changed VU.! c && ((row V.! c).style == st || continuation c) = findRunEnd (c + 1) st
         | otherwise = c
 
 -- | Redraw everything (first frame after attach, or after resize).

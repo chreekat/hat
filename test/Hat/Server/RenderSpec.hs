@@ -8,6 +8,7 @@ import Test.Hspec
 import Test.Hspec.QuickCheck (prop)
 import Test.QuickCheck
 
+import Hat.Gen.Cells (genGlyph)
 import Hat.Geometry
 import Hat.Model.Ids (PaneId (..))
 import Hat.Server.Render
@@ -201,6 +202,49 @@ applyOps = foldl apply
                             ]
                     in frame V.// [(pos.row, row V.// updates)]
 
+-- | A row of exactly so many columns holding wide glyphs and combining
+-- marks, each cell then restyled on its own, as a tint over part of the
+-- screen restyles one half of a wide glyph.
+genWideRow :: Int -> Gen (V.Vector Cell)
+genWideRow width = V.fromList <$> (mapM restyle . whole width . concat =<< vectorOf width genGlyph)
+  where
+    whole n cells = case splitAt n cells of
+        (kept, Cell Continuation _ : _) -> init kept <> [blankCell]
+        (kept, _) -> kept
+    restyle cell = frequency
+        [(3, pure cell), (1, (\st -> cell { style = st }) <$> elements cellStyles)]
+
+-- | What a terminal shows after the ops: a wide character takes two
+-- columns in one style, a combining one joins the cell before the cursor,
+-- and writing over half of a wide glyph blanks its other half.
+drawOn :: V.Vector Cell -> [DrawOp] -> V.Vector Cell
+drawOn = foldl draw
+  where
+    draw row = \case
+        Put pos st txt -> fst (T.foldl' (put st) (row, pos.col) txt)
+        _ -> row
+    put st (row, col) ch
+        | ch `elem` marks = (row V.// [ (col - 1, joined c) | Just c <- [row V.!? (col - 1)] ], col)
+        | ch `elem` wides = (cleared 2 V.// [(col, Cell (Glyph ch [] Wide) st), (col + 1, Cell Continuation st)], col + 2)
+        | otherwise = (cleared 1 V.// [(col, glyphCell ch st)], col + 1)
+      where
+        joined c = case c.content of
+            Glyph b ms w -> c { content = Glyph b (ms <> [ch]) w }
+            Continuation -> c
+        cleared n = row V.//
+            ([ (col - 1, blankCell) | Just (Cell Continuation _) <- [row V.!? col] ]
+            <> [ (col + n, blankCell) | Just (Cell Continuation _) <- [row V.!? (col + n)] ])
+    marks = "\x301\x308\x200d" :: String
+    wides = "\x4e16\x754c\x1f600" :: String
+
+-- | A terminal draws a wide glyph's second column in the glyph's style.
+shownStyles :: V.Vector Cell -> V.Vector Cell
+shownStyles row = V.imap shown row
+  where
+    shown i cell = case (cell.content, row V.!? (i - 1)) of
+        (Continuation, Just lead) -> cell { style = lead.style }
+        _ -> cell
+
 spec :: Spec
 spec = do
     describe "pane default colours (window-style, window-active-style)" $ do
@@ -251,6 +295,11 @@ spec = do
         -- run; the untouched third column is not re-sent.
         let ops = diffFrame old new
         ops `shouldBe` [Put Pos { row = 0, col = 0 } defaultStyle "aa"]
+
+    prop "a diff leaves a terminal showing the new row, whatever styles the halves of wide glyphs have" $
+        forAllBlind ((,) <$> genWideRow 12 <*> genWideRow 12) $ \(old, new) ->
+            shownStyles (drawOn old (diffFrame (V.singleton old) (V.singleton new)))
+                `sameRow` shownStyles new
 
     it "sends the cell before one led by a zero-width character" $ do
         let iso = Cell { content = Glyph '\x2069' ['|'] Narrow, style = defaultStyle { bold = True } }
