@@ -17,6 +17,7 @@
 { haskell, haskellPackages, libghostty-vt, nix-gitignore, ghcDebug ? false }:
 
 let
+  ghcDebugStub = import ./nix/ghc-debug-stub.nix { inherit haskell haskellPackages; };
   # The flag has to go on the Haskell derivation, not the one this file
   # returns: callPackage's .override takes THIS file's arguments, so
   # enableCabalFlag cannot reach the cabal flags from outside. cabal2nix reads
@@ -26,7 +27,7 @@ let
     if ghcDebug
     then haskell.lib.addBuildDepend
       (haskell.lib.enableCabalFlag drv "ghc-debug")
-      haskellPackages.ghc-debug-stub
+      ghcDebugStub
     else drv;
   # Checks and benchmarks stay enabled here so the package's test AND
   # benchmark dependencies are part of its build-input closure; the flake
@@ -62,5 +63,5 @@ haskell.lib.overrideCabal
     mainProgram = "hat";
     # shellFor derives the devShell's GHC from this; checks-enabled so test
     # deps come along.
-    passthru = (drv.passthru or { }) // { inherit withTests; };
+    passthru = (drv.passthru or { }) // { inherit withTests ghcDebugStub; };
   })

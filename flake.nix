@@ -56,9 +56,9 @@
         default = pkgs.haskellPackages.shellFor {
           # ghc-debug-stub is added to the shell's db (not to package.nix) so a
           # `cabal build -fghc-debug` resolves it while production stays clean.
-          packages = p: [
-            (pkgs.haskell.lib.addBuildDepend
-              (pkgs.callPackage ./package.nix { }).withTests p.ghc-debug-stub)
+          packages = _: [
+            (let hat = pkgs.callPackage ./package.nix { }; in
+              pkgs.haskell.lib.addBuildDepend hat.withTests hat.ghcDebugStub)
           ];
           nativeBuildInputs = [ pkgs.pkg-config ];
           # Installs the pre-commit hook that guards hat.nix against drift

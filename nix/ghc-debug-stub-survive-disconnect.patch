@@ -1,0 +1,114 @@
+From e79f9f521690ccf8e9c243d46f66082792cf98b5 Mon Sep 17 00:00:00 2001
+From: Bryan Richter <b@chreekat.net>
+Date: Mon, 14 Dec 2026 10:30:26 +0200
+Subject: [PATCH] stub: survive a client that disconnects mid-request
+
+Socket::read and Socket::write throw SocketError on EPIPE or ECONNRESET,
+but handle_connection only caught Parser::EndOfInput, so a client that
+went away with a request in flight sent the exception to std::terminate
+and aborted the debuggee. A client crashing (e.g. out of heap during a
+census) thus killed the very process it was inspecting.
+
+Catch SocketError in handle_connection and go back to accepting
+connections. While here, the handler now closes the client's fd and
+frees its buffers on every exit path; previously each connection leaked
+its fd, and a disconnect leaked the command buffer.
+---
+ stub/cbits/stub.cpp | 65 ++++++++++++++++++++++-----------------------
+ 1 file changed, 32 insertions(+), 33 deletions(-)
+
+diff --git a/stub/cbits/stub.cpp b/stub/cbits/stub.cpp
+index 7afb87c..0f8d910 100644
+--- a/stub/cbits/stub.cpp
++++ b/stub/cbits/stub.cpp
+@@ -8,11 +8,13 @@
+ #include <sys/socket.h>
+ #include <sys/un.h>
+ #include <sys/wait.h>
++#include <unistd.h>
+ #include <arpa/inet.h>
+ 
+ 
+ #include <thread>
+ #include <functional>
++#include <vector>
+ 
+ #include <Rts.h>
+ #include "socket.h"
+@@ -853,43 +855,40 @@ static int handle_command(Socket& sock, const char *buf, uint32_t cmd_len) {
+ 
+ static void handle_connection(const unsigned int sock_fd) {
+     Socket sock(sock_fd);
+-    char *buf = new char[MAX_CMD_SIZE];
+-    while (true) {
+-        trace("handler is waiting for a request\n");
+-        uint32_t cmdlen_n, cmdlen;
+-
+-        size_t n_read = sock.read((char *)&cmdlen_n, 4);
+-
+-        // If the read returns 0, consider it a disconnect
+-        if (n_read == 0) {
+-            trace("handler is done\n");
+-            return;
+-        }
+-
+-        cmdlen = ntohl(cmdlen_n);
+-
+-        char *large_buf = buf;
+-        bool use_large_buf = cmdlen > MAX_CMD_SIZE;
+-        if (use_large_buf) {
+-          large_buf = new char[cmdlen];
+-        }
++    std::vector<char> buf(MAX_CMD_SIZE);
++    // A client lost mid-request costs only its own connection.
++    try {
++        while (true) {
++            trace("handler is waiting for a request\n");
++            uint32_t cmdlen_n, cmdlen;
++
++            size_t n_read = sock.read((char *)&cmdlen_n, 4);
++
++            // If the read returns 0, consider it a disconnect
++            if (n_read == 0) {
++                trace("handler is done\n");
++                break;
++            }
+ 
+-        trace("reading cmd of length: %d\n", cmdlen);
+-        sock.read(large_buf, cmdlen);
+-        trace("leftover: %s\n", buf);
+-        try {
+-            handle_command(sock, large_buf, cmdlen);
+-        } catch (Parser::EndOfInput e) {
+-            barf("error");
+-            Response resp(sock);
+-            resp.finish(RESP_BAD_COMMAND);
+-        }
++            cmdlen = ntohl(cmdlen_n);
++            if (cmdlen > buf.size()) {
++                buf.resize(cmdlen);
++            }
+ 
+-        if (use_large_buf) {
+-          delete[] large_buf;
++            trace("reading cmd of length: %d\n", cmdlen);
++            sock.read(buf.data(), cmdlen);
++            try {
++                handle_command(sock, buf.data(), cmdlen);
++            } catch (Parser::EndOfInput e) {
++                barf("error");
++                Response resp(sock);
++                resp.finish(RESP_BAD_COMMAND);
++            }
+         }
++    } catch (const SocketError &e) {
++        trace("handler lost its client\n");
+     }
+-    delete[] buf;
++    close(sock_fd);
+ }
+ 
+ /* return non-zero on error */
+-- 
+2.54.0
+
