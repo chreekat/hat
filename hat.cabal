@@ -16,6 +16,14 @@ flag profiling
     default:     False
     manual:      True
 
+flag heap-profile
+    description: Run the server under a continuous info-table heap profile
+                 ('Hat.HeapProfile'), written under the XDG state directory;
+                 also turns on info-table maps. A deployment choice, off by
+                 default.
+    default:     False
+    manual:      True
+
 flag ghc-debug
     description: Link ghc-debug-stub and open a debug socket in the server
                  ('GHC.Debug.Stub.withGhcDebug') so ghc-debug-brick can attach
@@ -33,7 +41,7 @@ common defaults
         NoFieldSelectors
         OverloadedRecordDot
         OverloadedStrings
-    if flag(profiling) || flag(ghc-debug)
+    if flag(profiling) || flag(ghc-debug) || flag(heap-profile)
         ghc-options: -finfo-table-map -fdistinct-constructor-tables
     -- Every component, so that no binary runs the runtime's own entry code
     -- for String literals. See cbits/unpack_cstring.cmm.
@@ -96,6 +104,7 @@ library
         Hat.FuzzyMatch
         Hat.Geometry
         Hat.Glob
+        Hat.HeapProfile
         Hat.Intern
         Hat.Log
         Hat.Model
@@ -292,6 +301,8 @@ executable hat
     if flag(ghc-debug)
         cpp-options:   -DGHC_DEBUG
         build-depends: ghc-debug-stub ^>= 0.8.0.0
+    if flag(heap-profile)
+        cpp-options:   -DHEAP_PROFILE
 
 executable gen-fixtures
     import:             defaults, pedantry

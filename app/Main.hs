@@ -39,6 +39,9 @@ import Hat.Version (versionText)
 #ifdef GHC_DEBUG
 import GHC.Debug.Stub qualified
 #endif
+#ifdef HEAP_PROFILE
+import Hat.HeapProfile (ensureHeapProfiled)
+#endif
 
 data Cli = Cli
     { socketName :: Maybe String  -- ^ @-L@
@@ -72,12 +75,15 @@ main = do
     args <- getArgs
     case args of
         [a] | a == probeArg -> TIO.putStrLn (renderProbeAnswer readableEras)
-        ("--server" : path : rest) ->
+        ("--server" : path : rest) -> do
+#ifdef HEAP_PROFILE
+            ensureHeapProfiled path args
+#endif
             let (mhandover, cfgArgs) = takeReloadHandover rest
                 mconfig = case cfgArgs of
                     (cfg : _) -> Just cfg
                     _ -> Nothing
-            in case mhandover of
+            case mhandover of
                 Just h -> withServerDebug path (resumeServer path mconfig h)
                 Nothing -> withServerDebug path (runServer path mconfig)
         _ -> do

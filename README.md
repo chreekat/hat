@@ -193,6 +193,12 @@ set -g @color-scheme-light ~/.config/hat/light.conf
 `show-rts-stats` prints the server's GHC runtime counters (live and in-use
 heap, GC counts and CPU time), named as in `GHC.Stats`.
 
+A server built with the `heap-profile` flag (`heapProfile = true` in
+`package.nix`) records an info-table heap census every five minutes for as
+long as it runs. Each server image writes
+`~/.local/state/hat/heap/<socket>-<start time>.eventlog`; render it with
+`eventlog2html`.
+
 ## Rough edges
 
 - **Slower than tmux.** Hat is comfortable for daily use, but when last

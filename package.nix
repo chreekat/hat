@@ -14,7 +14,11 @@
 # ('Hat.Debug'), and turns on the info-table maps that name closures in it. Off
 # here: it is a deployment choice, made by whoever wants their servers
 # attachable without a rebuild-and-restart first.
-{ haskell, haskellPackages, libghostty-vt, nix-gitignore, ghcDebug ? false }:
+#
+# heapProfile runs every server under a continuous info-table heap profile
+# ('Hat.HeapProfile'). Off here for the same reason.
+{ haskell, haskellPackages, libghostty-vt, nix-gitignore, ghcDebug ? false
+, heapProfile ? false }:
 
 let
   ghcDebugStub = import ./nix/ghc-debug-stub.nix { inherit haskell haskellPackages; };
@@ -29,6 +33,10 @@ let
       (haskell.lib.enableCabalFlag drv "ghc-debug")
       ghcDebugStub
     else drv;
+  withHeapProfile = drv:
+    if heapProfile
+    then haskell.lib.enableCabalFlag drv "heap-profile"
+    else drv;
   # Checks and benchmarks stay enabled here so the package's test AND
   # benchmark dependencies are part of its build-input closure; the flake
   # devShell derives its GHC from this via shellFor and needs them to run
@@ -41,12 +49,12 @@ let
   # pre-commit hook in scripts/); callPackage on it avoids the IFD a live
   # callCabal2nix would incur. src is overridden to the gitignore-filtered
   # tree so a callPackage on a live checkout does not copy dist-newstyle.
-  withTests = haskell.lib.doBenchmark (withGhcDebug
+  withTests = haskell.lib.doBenchmark (withHeapProfile (withGhcDebug
     ((haskellPackages.callPackage ./hat.nix {
       libghostty-vt = libghostty-vt;
     }).overrideAttrs (_: {
       src = nix-gitignore.gitignoreSource [ ] ./.;
-    })));
+    }))));
   # dontCheck: the test suite locates the hat binary via `cabal list-bin`
   # and drives it through real ptys alongside dev tools (vim, htop, …) —
   # it runs in the dev shell (`cabal test`), not in the build sandbox.
