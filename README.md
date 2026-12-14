@@ -188,6 +188,11 @@ set -g @color-scheme-light ~/.config/hat/light.conf
 
 `set -s desktop-theme off` stops following the desktop.
 
+### Diagnostics
+
+`show-rts-stats` prints the server's GHC runtime counters (live and in-use
+heap, GC counts and CPU time), named as in `GHC.Stats`.
+
 ## Rough edges
 
 - **Slower than tmux.** Hat is comfortable for daily use, but when last

@@ -78,6 +78,7 @@ import Hat.Server.ReloadProbe (judgeReloadTarget, probeReloadTarget)
 import Hat.Server.Command.Bind (cmdBind, cmdUnbind)
 import Hat.Server.Command.ListKeys (cmdListKeys, printCommands)
 import Hat.Server.Command.ShowMessages (cmdShowMessages)
+import Hat.Server.Command.RtsStats (cmdShowRtsStats)
 import Hat.Server.MessageLog (logCommand)
 import Hat.Server.Command.CopyMode (SearchString (..), runCopyModeCommand)
 import Hat.Server.Command.Hook (cmdSetHook, cmdShowHooks, resolveHookTarget)
@@ -435,7 +436,7 @@ installHooks st = do
 hatOnlyCommands :: [Text]
 hatOnlyCommands =
     [ "activity-window", "list-snapshots", "restore-snapshot"
-    , "restart-server", "restart-client", "restart" ]
+    , "restart-server", "restart-client", "restart", "show-rts-stats" ]
 
 commandTable :: Map.Map Text CommandImpl
 commandTable = Map.fromList (concatMap expand commandSpecs)
@@ -543,6 +544,7 @@ commandSpecs =
     , (["show-hooks"], cmdShowHooks)
     , (["wait-for", "wait"], cmdWaitFor)
     , (["show-messages", "showmsgs"], cmdShowMessages)
+    , (["show-rts-stats"], cmdShowRtsStats)
     , (["lock-server", "lock"], unsupportedCommand "lock-server")
     , (["lock-session", "locks"], unsupportedCommand "lock-session")
     , (["lock-client", "lockc"], unsupportedCommand "lock-client")
