@@ -288,7 +288,9 @@ executable hat
     import:             defaults, pedantry
     hs-source-dirs:     app
     main-is:            Main.hs
-    ghc-options:        -threaded -rtsopts "-with-rtsopts=-N2 -T"
+    -- -I0: an idle major GC after every burst of pane output copies the
+    -- whole live heap, about once a second under a few trickling panes.
+    ghc-options:        -threaded -rtsopts "-with-rtsopts=-N2 -T -I0"
     build-depends:
         base        ^>= 4.20.2.0,
         bytestring  ^>= 0.12.2.0,
