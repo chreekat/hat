@@ -40,7 +40,7 @@ import Hat.Version (versionText)
 import GHC.Debug.Stub qualified
 #endif
 #ifdef HEAP_PROFILE
-import Hat.HeapProfile (ensureHeapProfiled)
+import Hat.HeapProfile (withHeapProfile)
 #endif
 
 data Cli = Cli
@@ -75,10 +75,7 @@ main = do
     args <- getArgs
     case args of
         [a] | a == probeArg -> TIO.putStrLn (renderProbeAnswer readableEras)
-        ("--server" : path : rest) -> do
-#ifdef HEAP_PROFILE
-            ensureHeapProfiled path args
-#endif
+        ("--server" : path : rest) -> heapProfiled path args $ do
             let (mhandover, cfgArgs) = takeReloadHandover rest
                 mconfig = case cfgArgs of
                     (cfg : _) -> Just cfg
@@ -95,6 +92,15 @@ main = do
                 RunCommand -> case rexAttachTarget cli.command of
                     Nothing -> clientMain =<< resolveConfig cli
                     Just target -> rexAttach cli target
+
+-- | The server under 'withHeapProfile' in a @-fheap-profile@ build; as is in
+-- any other.
+heapProfiled :: FilePath -> [String] -> IO a -> IO a
+#ifdef HEAP_PROFILE
+heapProfiled = withHeapProfile
+#else
+heapProfiled _ _ = id
+#endif
 
 -- | Run the server as a ghc-debug debuggee on the socket 'prepareDebugSocket'
 -- pins, so ghc-debug-brick can attach to the live process. Only the long-lived
