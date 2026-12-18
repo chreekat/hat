@@ -52,10 +52,9 @@ heapProfileRtsArgs stem =
     [ "+RTS"
     -- Census by info table; the eventlog's IPE map names each band's source.
     , "-hi"
-    -- A timed census practically never: the runtime's timer stops while the
-    -- server idles, so 'withHeapProfile' requests each one itself. (-i0
-    -- would mean a census at every collection, each promoted to major.)
-    , "-i1000000000"
+    -- No timed censuses: the runtime's timer stops while the server idles,
+    -- so 'withHeapProfile' requests each one itself.
+    , "--no-automatic-heap-samples"
     -- Heap samples only: scheduler events alone would dwarf them.
     , "-l-a"
     -- Readable while the server runs.
